@@ -92,3 +92,5 @@ credentials.json
 *.key
 .credentials
 gsm-suppliers-trips-source.zip
+
+.env
