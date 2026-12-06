@@ -1,0 +1,2688 @@
+import { useLoadingPopup } from "../src/globalLoading";
+import { customerPickerHint } from "../src/gstin";
+import { KeyboardAvoidingView, KeyboardAwareScrollView, type KeyboardAwareScrollViewRef } from "react-native-keyboard-controller";
+import { ActionPopup, appAlert } from "../src/ActionPopup";
+import { markConvertTrip, markNewTrip } from "../src/newTripFlash";
+import { MultiPhotoField } from "../src/MultiPhotoField";
+import { podItemsPatch, purchasePhotosPatch, tripPodItems, tripPurchasePhotos, type PodItem } from "../src/BillPhotoPreview";
+import { useFocusEffect, useLocalSearchParams, useRouter } from "expo-router";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import AsyncStorage from "@react-native-async-storage/async-storage";
+import {
+  Platform,
+  Pressable,
+  ScrollView,
+  StyleSheet,
+  View,
+} from "react-native";
+import { Modal } from "../src/AppModal";
+import { AppText as Text } from "../src/AppText";
+import { useSafeAreaInsets } from "../src/safeArea";
+import {
+  formatDcNo,
+  addBhatta,
+  addLoadingPoint,
+  addTrip,
+  addVehicle,
+  clearAllBillPhotos,
+  formatCurrency,
+  getSupervisorBalance,
+  getTrip,
+  listCustomers,
+  listDriverAdvanceCards,
+  listDrivers,
+  listBhattas,
+  listExpenses,
+  listLoadingPoints,
+  listMaterials,
+  listTrips,
+  listVehicles,
+  pushSystemNotification,
+  StorageQuotaError,
+  updateTrip,
+} from "../src/store";
+import type { Customer, Driver, LoadingPoint, Material, Trip, Vehicle } from "../src/types";
+import { ScreenHeader } from "../src/ScreenHeader";
+import { colors, monoFont, radius, spacing } from "../src/theme";
+import { Button, Field, SelectRow } from "../src/ui";
+import { PickerModal } from "../src/Picker";
+import { PendingDraftBanner } from "../src/PendingDraftBanner";
+import { DateField } from "../src/DateField";
+
+import { PurchaseQuantityCard } from "../src/PurchaseQuantityCard";
+import { useIsSupplier } from "../src/useIsSupplier";
+import { BillPhotoField } from "../src/BillPhotoField";
+import { apiAssignTripDc, apiPeekNextDc } from "../src/api";
+import { isEntityPending } from "../src/sync";
+import type { SupplierPaymentInfo } from "../src/SupplierPayFlow";
+import { RouteMapModal } from "../src/RouteMapModal";
+import { useToast } from "../src/Toast";
+import { useFormDraft } from "../src/useFormDraft";
+import { hasAccess, useAuth } from "../src/auth";
+import { consumeLastAdded } from "../src/pickerHints";
+import { getCurrentCoordsDetailed, reverseGeocodeCoords, coordsLabel, haversineKm } from "../src/geo";
+import { LocationPickerModal } from "../src/LocationPickerModal";
+import Ionicons from "@react-native-vector-icons/ionicons";
+import { isGstCustomer } from "../src/CustomerDetailsCard";
+
+
+type Errors = Partial<Record<
+  | "customer"
+  | "site"
+  | "material"
+  | "quantity"
+  | "rate"
+  | "purchaseQuantity"
+  | "purchaseRate"
+  | "date"
+  | "dcNo"
+  | "vehicle"
+  | "driver",
+  string
+>>;
+
+export default function AddTripScreen() {
+  const router = useRouter();
+  const insets = useSafeAreaInsets();
+  const toast = useToast();
+  const { user: me } = useAuth();
+  const isSupervisor = me?.role === "supervisor";
+  const isDriver = me?.role === "driver";
+  // Material Suppliers get the supplier-only form: no Driver, Trip
+  // Bhatta, Vehicle or Loading Point / route fields.
+  const isSupplier = useIsSupplier();
+  // When the Super Admin turns OFF the Drivers module for this user, the
+  // Driver picker and the driver bhatta box are hidden entirely and the
+  // driver is no longer required to save a trip.
+  const canDrivers = hasAccess(me, "canAccessDrivers") && !isSupplier;
+  // Material Suppliers (vehicles module off) don't pick a vehicle.
+  const canVehicles = hasAccess(me, "canAccessVehicles") && !isSupplier;
+  // Drivers completing their assigned load (Loading step) also see the
+  // driver section — bhatta + Driver Advance box with Payment Type chips
+  // — so they can record the advance the admin handed them at the
+  // loading point. `hasAccess` returns false for the driver role, so we
+  // explicitly OR it in here.
+  const showDriverSection = canDrivers || (isDriver && !isSupplier);
+  const params = useLocalSearchParams<{ customerId?: string; editId?: string; mode?: string }>();
+  const editing = !!params.editId;
+
+  const [customers, setCustomers] = useState<Customer[]>([]);
+  // Non-GST business → every bill is a Bill of Supply (same cache the ledger uses).
+  const [bizNonGst, setBizNonGst] = useState(false);
+  useEffect(() => {
+    AsyncStorage.getItem("gsm:gstRegistered").then((v) => setBizNonGst(v === "0")).catch(() => {});
+  }, []);
+  const [materials, setMaterials] = useState<Material[]>([]);
+  const [vehicles, setVehicles] = useState<Vehicle[]>([]);
+  const [drivers, setDrivers] = useState<Driver[]>([]);
+  // Track existing status for edit mode (used for approve flow)
+  const [existingStatus, setExistingStatus] = useState<"new" | "loading" | "draft" | "published" | undefined>(undefined);
+  // "approve mode" = admin opens a draft to approve it. "Edit Draft"
+  // passes mode=edit → plain edit; the trip stays a draft.
+  const isApproveMode = editing && existingStatus === "draft" && !isSupervisor && params.mode !== "edit";
+  // Hide Sale inputs whenever the trip is still in the Loading step
+  // (status "new" from the Create-New-Trip flow, or "loading" once the
+  // admin starts the loading step). Sale details only surface after the
+  // load is captured (draft → publish). Supervisors never see sale at all.
+  const isLoadingStep =
+    editing &&
+    (existingStatus === "new" || existingStatus === "loading");
+  const hideSale = isSupervisor || isLoadingStep;
+  // Edit Draft (admin, not approving): purchase side ONLY. Sale qty/rate,
+  // total and POD are entered on the Approve & Publish page. Their saved
+  // values stay untouched (state still carries them into the payload).
+  const isDraftEdit = editing && existingStatus === "draft" && !isApproveMode && !isSupervisor;
+
+  const [customerId, setCustomerId] = useState<string | null>(
+    params.customerId || null,
+  );
+  // True while the user is away on THIS form's "+ Add New" customer flow.
+  const pickedFromHereRef = useRef(false);
+  const [materialId, setMaterialId] = useState<string | null>(null);
+  const [vehicleId, setVehicleId] = useState<string | null>(null);
+  const [driverId, setDriverId] = useState<string | null>(null);
+  // Optional daily bhatta (allowance) for the selected driver — written
+  // as a separate driver_bhattas record on save, keyed to the trip date.
+  const [driverAllowance, setDriverAllowance] = useState("");
+  const [allowanceLocked, setAllowanceLocked] = useState(false);
+  // Live cached balance for the currently-selected driver. Powers the
+  // Payment Type "Balance: ₹X" pill on the driver's Loading page.
+  // Updated whenever the driver picker changes so the number here
+  // always matches what the Advances screen shows.
+  const [driverAdvanceBalance, setDriverAdvanceBalance] = useState(0);
+  const [dcNo, setDcNo] = useState("");
+  const [existingGstTrip, setExistingGstTrip] = useState(false);
+  // Set once the admin types/clears the DC field by hand — stops the
+  // next-serial prefill from overwriting their choice (or their blank).
+  const dcTouchedRef = useRef(false);
+  // Purchase photos (any number) — weigh slip, royalty, e-way bill …
+  const [purchasePhotos, setPurchasePhotos] = useState<string[]>([]);
+  // Optional proof-of-delivery photo on the SALE card (client request,
+  // Oct 2026) — same podPhoto field the End Trip sheet writes.
+  // Multiple POD photos (Jun 2026) — front, back and any others.
+  const [podItems, setPodItems] = useState<PodItem[]>([]);
+  // Site location text — auto-filled from the GPS Site Location pin's
+  // address (first segment) or restored when editing a trip.
+  const [siteLandmark, setSiteLandmark] = useState("");
+  // "Tap to pick a recent location" — the same picker the Create New
+  // Trip page uses, brought here per client request (Oct 2026): recent
+  // site texts newest-first, ✕ removes stale ones, "Type new location…"
+  // switches to free text. Writes into siteLandmark so the ledger/PDF
+  // keep working unchanged. Shares the hidden-list storage key with the
+  // Create New Trip page so a removal applies on both forms.
+  const [pastSites, setPastSites] = useState<string[]>([]);
+  const [hiddenSites, setHiddenSites] = useState<Set<string>>(new Set());
+  const [showSitePicker, setShowSitePicker] = useState(false);
+  const [siteTyped, setSiteTyped] = useState(false);
+  // Loading Point + delivery coords (offline Haversine distance calc)
+  const [loadingPoints, setLoadingPoints] = useState<LoadingPoint[]>([]);
+  const [loadingPointId, setLoadingPointId] = useState<string | null>(null);
+  const [deliveryLat, setDeliveryLat] = useState<number | null>(null);
+  const [deliveryLng, setDeliveryLng] = useState<number | null>(null);
+  const [deliveryAddress, setDeliveryAddress] = useState<string>("");
+  const [showLoadingPointPicker, setShowLoadingPointPicker] = useState(false);
+  const [showBillTypeInfo, setShowBillTypeInfo] = useState(false);
+  const [showLoadingMap, setShowLoadingMap] = useState(false);
+  const [showDeliveryMap, setShowDeliveryMap] = useState(false);
+  const [showRouteMap, setShowRouteMap] = useState(false);
+  const [capturingLoading, setCapturingLoading] = useState(false);
+  // Sale
+  const [qty, setQty] = useState("");
+  const [rate, setRate] = useState("");
+  // Purchase
+  const [purchaseQty, setPurchaseQty] = useState("");
+  const [purchaseRate, setPurchaseRate] = useState("");
+  // Load-linked expenses (Jun 2026): "+ Add Expenses" opens the existing
+  // Expenses page with this id; every expense saved there carries
+  // tripId = this id. A new trip gets its id up-front so the link holds
+  // once the trip is saved with the same id.
+  const [newTripId, setNewTripId] = useState(
+    () => `t${Date.now().toString(36)}${Math.random().toString(36).slice(2, 8)}`,
+  );
+  const [tripExpenses, setTripExpenses] = useState<{ total: number; count: number }>({
+    total: 0,
+    count: 0,
+  });
+  // Payment source: whose cash paid the seller for this trip's purchase.
+  // Only surfaced to supervisors — admins & super admins treat all trips
+  // as "admin_paid" implicitly (no advance ledger to deduct from).
+  const [paymentSource, setPaymentSource] = useState<"advance" | "admin_paid">(
+    "advance",
+  );
+  // Set when the purchase is paid via Pay Now (UPI QR scan) while this
+  // form is open — merged into the save payload so a brand-new trip
+  // carries its payment record from the start.
+  const [purchasePaidInfo, setPurchasePaidInfo] =
+    useState<SupplierPaymentInfo | null>(null);
+  // The paymentSource saved on the trip record being edited (may be
+  // undefined for legacy trips). Admins don't see the Payment Type
+  // picker, so on edit/approve we write THIS back verbatim — publishing
+  // must never wipe a supervisor/driver's "advance" choice off the
+  // advance ledger.
+  const [originalPaymentSource, setOriginalPaymentSource] = useState<
+    "advance" | "admin_paid" | undefined
+  >(undefined);
+  // The driver whose advance wallet the purchase was charged to (set by
+  // the Loading sheet for every role, Oct 2026). Admins don't see the
+  // picker, so on edit/approve this is written back verbatim — exactly
+  // like originalPaymentSource above.
+  const [originalAdvanceWalletDriverId, setOriginalAdvanceWalletDriverId] =
+    useState<string | null | undefined>(undefined);
+  // Supervisor's current cash-advance balance — read once on mount so we
+  // can display a "Insufficient balance" warning when they pick Advance
+  // Payment for a purchase larger than what they hold.
+  const [advanceBalance, setAdvanceBalance] = useState<number | null>(null);
+  // Auto-link: sale qty mirrors purchase qty unless user manually changes it
+  const [saleQtyManual, setSaleQtyManual] = useState(false);
+
+  const [dateText, setDateText] = useState(defaultDate());
+  const [showCust, setShowCust] = useState(false);
+  const [showMat, setShowMat] = useState(false);
+  const [showVeh, setShowVeh] = useState(false);
+  const [showDriver, setShowDriver] = useState(false);
+
+  const [errors, setErrors] = useState<Errors>({});
+  // Every trip in this business — used to reject duplicate DC numbers
+  // when the admin types one manually (client request, Oct 2026).
+  const [allTripsList, setAllTripsList] = useState<Trip[]>([]);
+  const [saving, setSaving] = useState(false);
+  // Save popup state machine (client request, Oct 2026): a clean centered
+  // modal replaces the old inline "Saving..." button label.
+  // hidden → saving → success | error (error → Retry re-runs the save).
+  const [saveModal, setSaveModal] = useState<
+    "hidden" | "saving" | "success" | "error"
+  >("hidden");
+  useLoadingPopup(saveModal === "saving", "Saving trip...");
+  // null = not applicable, true = backend confirmed, false = still in the
+  // offline outbox (honestly reported as "will sync when online").
+  const [saveSynced, setSaveSynced] = useState<boolean | null>(null);
+  // Hard re-entrancy guard: rapid double-taps must never create
+  // duplicate trips, even before the first render disables the button.
+  const saveBusyRef = useRef(false);
+  // Preserve the in-progress trip across App Lock / process death
+  // (client request, Oct 2026). Create mode only — editing reloads the
+  // saved trip. Photos are NOT drafted (data URIs would be too heavy).
+  const tripDraft = useFormDraft(
+    "add-trip-new",
+    {
+      customerId,
+      materialId,
+      vehicleId,
+      driverId,
+      driverAllowance,
+      dcNo,
+      siteLandmark,
+      loadingPointId,
+      deliveryLat,
+      deliveryLng,
+      deliveryAddress,
+      qty,
+      rate,
+      purchaseQty,
+      purchaseRate,
+      dateText,
+      saleQtyManual,
+      // Keeps "+ Add Expenses" links valid after a draft restore.
+      newTripId,
+    },
+    (d) => {
+      // Opened from a customer's page (+ Trip) → that customer always wins
+      // over whatever customer an older draft had. The old draft's site and
+      // DC belong to the other customer, so they are not carried over.
+      const otherCustomer =
+        !!params.customerId && !!d.customerId && d.customerId !== params.customerId;
+      if (params.customerId) setCustomerId(params.customerId);
+      else if (d.customerId !== undefined) setCustomerId(d.customerId as any);
+      if (otherCustomer) {
+        delete d.dcNo;
+        delete d.siteLandmark;
+        delete d.deliveryLat;
+        delete d.deliveryLng;
+        delete d.deliveryAddress;
+      }
+      if (d.materialId !== undefined) setMaterialId(d.materialId as any);
+      if (d.vehicleId !== undefined) setVehicleId(d.vehicleId as any);
+      if (d.driverId !== undefined) setDriverId(d.driverId as any);
+      if (d.driverAllowance !== undefined)
+        setDriverAllowance(String(d.driverAllowance));
+      if (d.dcNo !== undefined) setDcNo(String(d.dcNo));
+      if (d.siteLandmark !== undefined) setSiteLandmark(String(d.siteLandmark));
+      if (d.loadingPointId !== undefined)
+        setLoadingPointId(d.loadingPointId as any);
+      if (d.deliveryLat !== undefined) setDeliveryLat(d.deliveryLat as any);
+      if (d.deliveryLng !== undefined) setDeliveryLng(d.deliveryLng as any);
+      if (d.deliveryAddress !== undefined)
+        setDeliveryAddress(String(d.deliveryAddress));
+      if (d.qty !== undefined) setQty(String(d.qty));
+      if (d.rate !== undefined) setRate(String(d.rate));
+      if (d.purchaseQty !== undefined) setPurchaseQty(String(d.purchaseQty));
+      if (d.purchaseRate !== undefined)
+        setPurchaseRate(String(d.purchaseRate));
+      if (d.dateText !== undefined) setDateText(String(d.dateText));
+      if (d.saleQtyManual !== undefined) setSaleQtyManual(!!d.saleQtyManual);
+      if (typeof d.newTripId === "string" && d.newTripId) setNewTripId(d.newTripId);
+    },
+    { enabled: !editing },
+  );
+  // The trip's original creator when editing — preserved on save so the
+  // "Created by" line never disappears (null when the trip never had one,
+  // e.g. quick-created via Create New Trip before attribution existed).
+  const [existingCreatedBy, setExistingCreatedBy] = useState<string | null>(
+    null,
+  );
+  const scrollRef = useRef<KeyboardAwareScrollViewRef>(null);
+  // Save validation → scroll the FIRST invalid field into view (stops there).
+  const anchors = useRef<Record<string, View | null>>({});
+  const anchorRef = (k: string) => (el: View | null) => {
+    anchors.current[k] = el;
+  };
+  const scrollY = useRef(0);
+  const scrollToField = (k: string) => {
+    const key = k === "dcNo" ? "date" : k === "rate" ? "quantity" : k;
+    const el = anchors.current[key];
+    const sv: any = scrollRef.current;
+    if (!el || !sv?.measureInWindow) return sv?.scrollTo?.({ y: 0, animated: true });
+    sv.measureInWindow((_x: number, svTop: number) => {
+      el.measureInWindow((_x2: number, y: number) => {
+        sv.scrollTo({ y: Math.max(0, scrollY.current + (y - svTop) - 16), animated: true });
+      });
+    });
+  };
+
+  // Remove a stale site from the recent-locations picker (shared with
+  // the Create New Trip page via the "hidden_site_locations" key).
+  const hideSite = useCallback(
+    async (site: string) => {
+      const next = new Set(hiddenSites);
+      next.add(site.toLowerCase());
+      setHiddenSites(next);
+      setPastSites((p) =>
+        p.filter((s) => s.toLowerCase() !== site.toLowerCase()),
+      );
+      try {
+        await AsyncStorage.setItem(
+          "hidden_site_locations",
+          JSON.stringify([...next]),
+        );
+      } catch {
+        /* non-fatal */
+      }
+    },
+    [hiddenSites],
+  );
+
+  const load = useCallback(async () => {
+    const [c, m, v, dr, lps, allTrips] = await Promise.all([
+      listCustomers(),
+      listMaterials(),
+      listVehicles(),
+      listDrivers(),
+      listLoadingPoints(),
+      listTrips(),
+    ]);
+    setCustomers(c);
+    setMaterials(m);
+    setVehicles(v);
+    setDrivers(dr);
+    setLoadingPoints(lps);
+    setAllTripsList(allTrips);
+    // DC / No prefill (client request, Oct 2026): a NEW trip form shows
+    // the next running serial (highest existing DC + 1) instead of the
+    // old "Auto" text. Editing keeps the trip's own DC; a manually
+    // typed/cleared value is never overwritten.
+    if (!params.editId && !dcTouchedRef.current) {
+      // Only the server's exact next serial is shown (no local "max + 1"
+      // guess that could jump). Offline / Super Admin → blank "Auto":
+      // the server assigns the serial when the trip is saved.
+      apiPeekNextDc().then((dc) => {
+        if (dc && !dcTouchedRef.current) setDcNo(dc);
+      });
+    }
+    // Distinct previously-used site locations, most recent first, minus
+    // the ones the user removed via the picker's ✕.
+    const seen = new Set<string>();
+    const sites: string[] = [];
+    const sortedTrips = [...allTrips].sort((a, b) =>
+      (b.createdAt || b.date || "").localeCompare(a.createdAt || a.date || ""),
+    );
+    for (const t of sortedTrips) {
+      const s = (t.siteLandmark || t.siteLocation || "").trim();
+      if (!s) continue;
+      const key = s.toLowerCase();
+      if (seen.has(key)) continue;
+      seen.add(key);
+      sites.push(s);
+      if (sites.length >= 50) break;
+    }
+    let hidden = new Set<string>();
+    try {
+      const raw = await AsyncStorage.getItem("hidden_site_locations");
+      if (raw) hidden = new Set(JSON.parse(raw));
+    } catch {
+      /* ignore corrupt cache */
+    }
+    setHiddenSites(hidden);
+    setPastSites(sites.filter((s) => !hidden.has(s.toLowerCase())));
+    // DC numbers are NOT suggested or assigned here anymore (client
+    // spec, Oct 2026) — the backend generates one only at Trip End.
+    // If we just returned from an inline "+ Add New" picker flow, auto-select
+    // the newly-created record so the user doesn't have to re-open the picker
+    // and hunt for it. Clears the hints so a subsequent visit is clean.
+    const newCust = consumeLastAdded("customer");
+    // Opened for a specific customer (+ Trip) → only a customer created
+    // from THIS form's picker (it replaces the preselect via the param-less
+    // picker flow) may win; a hint from elsewhere is just discarded.
+    if (newCust && c.some((x) => x.id === newCust) && !(params.customerId && !pickedFromHereRef.current)) {
+      setCustomerId(newCust);
+      setErrors((e) => ({ ...e, customer: undefined }));
+    }
+    pickedFromHereRef.current = false;
+    const newMat = consumeLastAdded("material");
+    if (newMat && m.some((x) => x.id === newMat)) {
+      setMaterialId(newMat);
+      setErrors((e) => ({ ...e, material: undefined }));
+    }
+    const newVeh = consumeLastAdded("vehicle");
+    if (newVeh && v.some((x) => x.id === newVeh)) {
+      setVehicleId(newVeh);
+      setErrors((e) => ({ ...e, vehicle: undefined }));
+    }
+    const newDrv = consumeLastAdded("driver");
+    if (newDrv && dr.some((x) => x.id === newDrv)) {
+      setDriverId(newDrv);
+      setErrors((e) => ({ ...e, driver: undefined }));
+    }
+    const newLp = consumeLastAdded("loadingPoint");
+    if (newLp && lps.some((x) => x.id === newLp)) {
+      setLoadingPointId(newLp);
+    }
+  }, [params.editId, params.customerId]);
+
+  useFocusEffect(
+    useCallback(() => {
+      load();
+    }, [load]),
+  );
+
+  // Linked expenses — refreshed every time we come back from the
+  // Expenses page so Total Expenses and Net Profit update instantly.
+  const expLinkId = params.editId ? String(params.editId) : newTripId;
+  useFocusEffect(
+    useCallback(() => {
+      (async () => {
+        const all = await listExpenses();
+        const mine = all.filter((e) => e.tripId === expLinkId);
+        setTripExpenses({
+          total: +mine.reduce((s2, e) => s2 + (Number(e.amount) || 0), 0).toFixed(2),
+          count: mine.length,
+        });
+      })();
+    }, [expLinkId]),
+  );
+
+  const resolveAutoBhatta = useCallback(
+    async (
+      drvId?: string | null,
+      tripId?: string,
+    ): Promise<{ amount: string; locked: boolean }> => {
+      if (!editing || !drvId) return { amount: "", locked: false };
+      const list = await listBhattas();
+      // ONLY the trip-specific bhatta entered on the Loading page carries
+      // over to Approve & Publish — matched by trip AND driver. Never
+      // fall back to the driver's usual/default bhatta and never auto-
+      // fill 0: when Loading had no bhatta, this field stays EMPTY.
+      const linked = tripId
+        ? list.find((b) => b.tripId === tripId && b.driverId === drvId)
+        : undefined;
+      return linked
+        ? { amount: String(linked.amount), locked: true }
+        : { amount: "", locked: false };
+    },
+    [editing],
+  );
+
+
+  useEffect(() => {
+    // Fetch supervisor's remaining advance balance so we can show a
+    // real-time warning if they pick Advance Payment while short on cash.
+    if (!isSupervisor || !me?.id) return;
+    (async () => {
+      const snap = await getSupervisorBalance(me.id);
+      setAdvanceBalance(snap.remaining);
+      // When the wallet is empty we hide the picker entirely, so lock
+      // the payment source to "admin_paid" — otherwise a stale local
+      // default of "advance" would ping the (empty) ledger.
+      if ((snap.remaining || 0) <= 0) {
+        setPaymentSource("admin_paid");
+      }
+    })();
+  }, [isSupervisor, me?.id]);
+
+  useEffect(() => {
+    if (!params.editId) return;
+    (async () => {
+      const t = await getTrip(params.editId!);
+      if (!t) return;
+      const isDraft = t.status === "draft";
+      setExistingCreatedBy(t.createdByUserId ?? null);
+      // Draft with no sale yet (supervisor drafts save sale = 0): prefill
+      // sale QTY from purchase so the admin only enters the RATE. A draft
+      // that already carries sale qty/rate keeps them (Edit & Approve).
+      const hasSale = Number(t.quantity) > 0 && Number(t.rate) > 0;
+      const approvingNow = isDraft && !isSupervisor && !hasSale;
+      setExistingStatus((t.status as any) || "published");
+      setCustomerId(t.customerId);
+      setMaterialId(t.materialId);
+      setVehicleId(t.vehicleId ?? null);
+      setDriverId(t.driverId ?? null);
+      setDcNo(t.dcNo || "");
+      setExistingGstTrip(!!t.gstTrip);
+      setPurchasePhotos(tripPurchasePhotos(t));
+      setPodItems(tripPodItems(t));
+      setSiteLandmark(t.siteLandmark || t.siteLocation || "");
+      setLoadingPointId(t.loadingPointId ?? null);
+      setDeliveryLat(t.deliveryLat ?? null);
+      setDeliveryLng(t.deliveryLng ?? null);
+      setDeliveryAddress(t.deliveryAddress || "");
+      // Backfill purchase from legacy costPerUnit if present
+      const pQty =
+        t.purchaseQuantity != null
+          ? String(t.purchaseQuantity)
+          : t.costPerUnit != null && t.quantity
+            ? String(t.quantity)
+            : "";
+      const pRate =
+        t.purchaseRate != null
+          ? String(t.purchaseRate)
+          : t.costPerUnit != null
+            ? String(t.costPerUnit)
+            : "";
+      setPurchaseQty(pQty);
+      setPurchaseRate(pRate);
+      // Preserve the original payment source on edit; default to "advance"
+      // when the record predates this feature. The raw value is kept in
+      // originalPaymentSource so admin edits re-save it verbatim.
+      setPaymentSource(
+        t.paymentSource === "admin_paid" ? "admin_paid" : "advance",
+      );
+      setOriginalPaymentSource(t.paymentSource);
+      setOriginalAdvanceWalletDriverId(t.advanceWalletDriverId ?? null);
+      if (approvingNow) {
+        // Draft trips are saved with sale qty/rate = 0 by the supervisor.
+        // Pre-fill sale QTY from purchase QTY so admin only enters the RATE.
+        setQty(pQty);
+        setRate(""); // admin will fill this
+        setSaleQtyManual(false); // keep the mirror live
+      } else {
+        setQty(String(t.quantity));
+        setRate(String(t.rate));
+        // If existing trip has different purchase & sale qty, keep them independent
+        if (
+          t.purchaseQuantity != null &&
+          Number(t.purchaseQuantity) !== Number(t.quantity)
+        ) {
+          setSaleQtyManual(true);
+        }
+      }
+      setDateText(isoToDateText(t.date));
+      const autoBhatta = await resolveAutoBhatta(t.driverId ?? null, t.id);
+      setDriverAllowance(autoBhatta.amount);
+      setAllowanceLocked(autoBhatta.locked);
+    })();
+  }, [params.editId, isSupervisor, resolveAutoBhatta]);
+
+  // Approve/edit only: if the locked bhatta is showing and the approver
+  // switches driver, re-resolve — only a Loading-entered bhatta linked to
+  // this trip AND the new driver carries over; otherwise the field
+  // empties (never the new driver's default).
+  useEffect(() => {
+    if (!editing || !allowanceLocked) return;
+    (async () => {
+      const auto = await resolveAutoBhatta(driverId, params.editId);
+      if (auto.amount) {
+        setDriverAllowance(auto.amount);
+      } else {
+        setDriverAllowance("");
+        setAllowanceLocked(false);
+      }
+    })();
+  }, [editing, allowanceLocked, driverId, params.editId, resolveAutoBhatta]);
+
+  // Live driver advance balance for the "Use from Advance" field. Pulls
+  // the per-driver card data (same aggregator the Advances page uses) so
+  // the number here always matches what the Advances screen shows. If
+  // the admin tops up the driver's advance from the Advances page then
+  // comes back to this trip, re-focusing refreshes the number too.
+  useEffect(() => {
+    (async () => {
+      if (!driverId) {
+        setDriverAdvanceBalance(0);
+        return;
+      }
+      try {
+        const cards = await listDriverAdvanceCards();
+        const mine = cards.find((c) => c.driverId === driverId);
+        setDriverAdvanceBalance(mine?.remaining || 0);
+        // Same empty-wallet rule as the supervisor flow: when the driver
+        // has no advance balance, lock Payment Type to Company Payment
+        // so a stale "advance" default can't ping an empty wallet.
+        if (isDriver && (mine?.remaining || 0) <= 0) {
+          setPaymentSource("admin_paid");
+        }
+      } catch {
+        setDriverAdvanceBalance(0);
+      }
+    })();
+  }, [driverId, isDriver]);
+
+  const saleAmount = useMemo(() => {
+    const q = parseFloat(qty);
+    const r = parseFloat(rate);
+    if (isNaN(q) || isNaN(r)) return 0;
+    return +(q * r).toFixed(2);
+  }, [qty, rate]);
+
+  const purchaseAmount = useMemo(() => {
+    const q = parseFloat(purchaseQty);
+    const r = parseFloat(purchaseRate);
+    if (isNaN(q) || isNaN(r)) return 0;
+    return +(q * r).toFixed(2);
+  }, [purchaseQty, purchaseRate]);
+
+  // Sum of Expenses-page entries linked to this load (counted once).
+  const totalExpenses = tripExpenses.total;
+
+  // PAYMENT TYPE (Advance Payment vs Company Payment) — supervisors see
+  // their own advance wallet; drivers on the Loading page see the SAME
+  // section backed by the driver advance wallet (driverAdvanceBalance
+  // comes from listDriverAdvanceCards, the same aggregator the Advances
+  // page uses). Hidden when the wallet is empty — identical rule to the
+  // supervisor flow.
+  const paymentTypeBalance = isSupervisor
+    ? advanceBalance
+    : isDriver
+      ? driverAdvanceBalance
+      : null;
+  const showPaymentType =
+    (isSupervisor || isDriver) &&
+    paymentTypeBalance !== null &&
+    paymentTypeBalance > 0;
+
+  const custName = customers.find((c) => c.id === customerId)?.name;
+  // Pending Draft / Drop entries of the picked customer (newest first) —
+  // shown as a non-blocking banner on a NEW trip form.
+  const pendingForCustomer = useMemo(
+    () =>
+      customerId
+        ? allTripsList
+            .filter(
+              (t) =>
+                t.customerId === customerId &&
+                (t.status === "draft" || t.status === "new" || t.status === "loading"),
+            )
+            .sort((a, b) => (b.createdAt || "").localeCompare(a.createdAt || ""))
+        : [],
+    [allTripsList, customerId],
+  );
+  // Bill Type is inherited from the customer's Customer Type (set on the
+  // New Customer page) — there is no per-trip toggle anymore. Trips saved
+  // before this change keep their stored billType.
+  const derivedBillType: "gst" | "non_gst" =
+    customers.find((c) => c.id === customerId)?.customerType === "gst"
+      ? "gst"
+      : "non_gst";
+  // GST customer → no DC number (billed through the GST invoice). Same
+  // rule as Bill Type. New trips follow the selected customer live; saved
+  // trips keep the flag they were created with, so old records never change.
+  const gstTrip = editing ? existingGstTrip : derivedBillType === "gst";
+  const matName = materials.find((m) => m.id === materialId)?.name;
+  const vehNum = vehicles.find((v) => v.id === vehicleId)?.number;
+  const driverName = drivers.find((d) => d.id === driverId)?.name;
+
+  // Selected loading point + its saved GPS pin
+  const selectedLp = useMemo(
+    () => loadingPoints.find((lp) => lp.id === loadingPointId) || null,
+    [loadingPoints, loadingPointId],
+  );
+
+  // Auto-fill Delivery coords from the customer's saved default site
+  // whenever the customer changes and delivery hasn't been captured yet.
+  useEffect(() => {
+    if (!customerId) return;
+    if (deliveryLat != null || deliveryLng != null) return;
+    const c = customers.find((x) => x.id === customerId);
+    if (c?.siteLat != null && c?.siteLng != null) {
+      setDeliveryLat(c.siteLat);
+      setDeliveryLng(c.siteLng);
+    }
+  }, [customerId, customers, deliveryLat, deliveryLng]);
+
+  // Live Haversine distance between the two pins (null when either missing)
+  const distanceKm = useMemo(
+    () =>
+      haversineKm(
+        selectedLp ? { lat: selectedLp.lat, lng: selectedLp.lng } : null,
+        deliveryLat != null && deliveryLng != null
+          ? { lat: deliveryLat, lng: deliveryLng }
+          : null,
+      ),
+    [selectedLp, deliveryLat, deliveryLng],
+  );
+
+  // Clear the current site (delivery) pin so the user can re-pick.
+  const onClearDelivery = () => {
+    setDeliveryLat(null);
+    setDeliveryLng(null);
+    setDeliveryAddress("");
+  };
+
+  // Called when the user hits **Save Location** in the map popup for
+  // the Loading Point. Persists the pin as a saved LoadingPoint record
+  // (auto-named when the user didn't supply one) so the same origin is
+  // reusable across trips.
+  const onLoadingMapSave = async (r: {
+    address: string;
+    lat: number;
+    lng: number;
+  }) => {
+    // Named from the resolved address; when no address could be
+    // resolved (offline) the pin is named by its coordinates — never
+    // a fake "Loading Point N".
+    const hasAddr = !!(r.address && r.address.trim().length > 0);
+    const autoName = hasAddr
+      ? r.address.split(",")[0].trim().slice(0, 60)
+      : coordsLabel(r.lat, r.lng);
+    const created = await addLoadingPoint({
+      name: autoName,
+      lat: r.lat,
+      lng: r.lng,
+    });
+    setLoadingPoints((prev) => [...prev, created]);
+    setLoadingPointId(created.id);
+    if (hasAddr) {
+      toast.success(`Loading point saved  ${autoName}`);
+    } else {
+      toast.show("Pin saved — area name unavailable. Check internet.");
+    }
+  };
+
+  // Header action inside the Loading Point picker: capture the driver's
+  // current GPS and instantly save it as a fresh Loading Point, named
+  // after the real area (reverse-geocoded). When the name can't be
+  // resolved the pin is saved under its coordinates — never a fake
+  // "Loading Point N".
+  const onUseCurrentLocationForLoadingPoint = async () => {
+    setCapturingLoading(true);
+    try {
+      const res = await getCurrentCoordsDetailed();
+      if (!res.coords) {
+        // Specific, actionable message per failure reason.
+        toast.error(
+          res.error === "denied"
+            ? "Location permission blocked — allow Location for this app/browser and try again."
+            : res.error === "unsupported"
+              ? "This device/browser doesn't support GPS — pick the point on the map instead."
+              : "Couldn't read GPS — turn on device Location and try again.",
+        );
+        return;
+      }
+      const c = res.coords;
+      // Reverse-geocode so the input shows the PLACE NAME (e.g.
+      // "Kukatpally, Hyderabad") — not a generic "Loading Point N".
+      const addr = await reverseGeocodeCoords(c.lat, c.lng);
+      const autoName = addr
+        ? addr.split(",").slice(0, 2).join(",").trim().slice(0, 60)
+        : coordsLabel(c.lat, c.lng);
+      const created = await addLoadingPoint({
+        name: autoName,
+        lat: c.lat,
+        lng: c.lng,
+      });
+      // Refresh local list and select the new record.
+      setLoadingPoints((prev) => [...prev, created]);
+      setLoadingPointId(created.id);
+      setShowLoadingPointPicker(false);
+      if (addr) {
+        toast.success(`Saved as ${autoName}`);
+      } else {
+        toast.show("Pin saved — area name unavailable. Check internet.");
+      }
+    } finally {
+      setCapturingLoading(false);
+    }
+  };
+
+  // Site Location (GPS) map save → store the pin on the trip and, when
+  // no site text exists yet, use the first part of the address as the
+  // site landmark so ledger/PDF rows have a readable location name.
+  const onDeliveryMapSave = (r: {
+    address: string;
+    lat: number;
+    lng: number;
+  }) => {
+    setDeliveryLat(r.lat);
+    setDeliveryLng(r.lng);
+    setDeliveryAddress(r.address || "");
+    setSiteLandmark((cur) => {
+      if (cur.trim()) return cur;
+      const fromAddr = (r.address || "").split(",")[0].trim().slice(0, 60);
+      return fromAddr || cur;
+    });
+    // GPS pin satisfies the required Site Location field too.
+    setErrors((e) => ({ ...e, site: undefined }));
+    toast.success("Site location saved");
+  };
+
+  // Swap the loading-point and site pins. Only meaningful when both
+  // sides have coords — we swap the coords and clear the loading-point
+  // *id* since the pin no longer matches a saved LoadingPoint record.
+  // Users can then save the new origin from the Loading Points screen.
+  const onSwapLocations = () => {
+    if (!selectedLp || deliveryLat == null || deliveryLng == null) {
+      toast.error("Set both locations before swapping");
+      return;
+    }
+    const prevLpLat = selectedLp.lat ?? null;
+    const prevLpLng = selectedLp.lng ?? null;
+    if (prevLpLat == null || prevLpLng == null) return;
+    setDeliveryLat(prevLpLat);
+    setDeliveryLng(prevLpLng);
+    // Try to find a saved loading point at the previous delivery coords
+    const match = loadingPoints.find(
+      (lp) =>
+        lp.lat != null &&
+        lp.lng != null &&
+        Math.abs((lp.lat as number) - (deliveryLat as number)) < 0.0002 &&
+        Math.abs((lp.lng as number) - (deliveryLng as number)) < 0.0002,
+    );
+    setLoadingPointId(match ? match.id : null);
+    if (!match) {
+      toast.success(
+        "Swapped. Save the new origin from Loading Points to name it.",
+      );
+    }
+  };
+
+  const validate = (): Errors => {
+    const e: Errors = {};
+    if (!customerId) e.customer = "Please select a customer";
+    // Site Location is REQUIRED (client request, Oct 2026) — either pick
+    // a recent location / type one, or drop the GPS pin (which fills the
+    // same siteLandmark text).
+    if (!siteLandmark.trim())
+      e.site = "Please select or enter a site location";
+    if (!materialId) e.material = "Please select a material";
+    // Weigh slip, royalty/e-way bill and loading point are OPTIONAL — a
+    // missing weigh slip is flagged on the Trip Card ("Slip Missing")
+    // instead of blocking the save.
+    // Sale side only required when NOT hiding sale (i.e., admin/super_admin, or admin approving)
+    // Edit Draft has no sale fields — sale qty/rate are required only when
+    // the draft is approved.
+    if (!hideSale && !isDraftEdit) {
+      const q = parseFloat(qty);
+      const r = parseFloat(rate);
+      if (isNaN(q) || q <= 0) e.quantity = "Enter a valid quantity";
+      if (isNaN(r) || r <= 0) e.rate = "Enter a valid rate";
+    }
+    // Purchase qty + rate are OPTIONAL (client request, Nov 2026) — a
+    // trip can be saved with the purchase side blank.
+    const iso = parseDate(dateText);
+    if (!iso) e.date = "Enter a valid date";
+    // Manual DC number (client request, Oct 2026): optional — blank means
+    // the backend auto-assigns the next serial at Trip End. When typed it
+    // must be numeric and unique across this business's trips.
+    const dcTyped = gstTrip ? "" : dcNo.trim();
+    if (dcTyped) {
+      if (!/^\d+$/.test(dcTyped)) {
+        e.dcNo = "DC number must be numeric";
+      } else {
+        const n = parseInt(dcTyped, 10);
+        const clash = allTripsList.find((t) => {
+          if (t.id === params.editId) return false;
+          const tn = parseInt(String(t.dcNo || "").replace(/[^\d]/g, ""), 10);
+          return !isNaN(tn) && tn === n;
+        });
+        if (clash) e.dcNo = `DC ${formatDcNo(String(n))} already exists — use another number`;
+      }
+    }
+    // Vehicle is OPTIONAL (client request, Oct 2026): a trip can be
+    // saved without one — hired/unknown vehicles simply stay unlinked.
+    if (canDrivers && !driverId) e.driver = "Please select a driver";
+    return e;
+  };
+
+  const onSave = async () => {
+    const e = validate();
+    setErrors(e);
+    if (Object.keys(e).length > 0) {
+      // Surface the first validation error as a toast so users on small
+      // screens don't tap "Save" and think nothing happened when the
+      // offending field is scrolled off-screen. Also scroll the ScrollView
+      // to the top so the earliest error is immediately visible.
+      const order: (keyof Errors)[] = [
+        // Same top-to-bottom order as the fields appear on screen.
+        "customer",
+        "date",
+        "dcNo",
+        "material",
+        "vehicle",
+        "driver",
+        "site",
+        "quantity",
+        "rate",
+      ];
+      const firstKey = order.find((k) => e[k]);
+      const firstMsg = firstKey ? e[firstKey] : "Please fix highlighted fields";
+      toast.error(firstMsg || "Please fix highlighted fields");
+      if (firstKey) scrollToField(firstKey);
+      return;
+    }
+
+    const iso = parseDate(dateText)!;
+    // For supervisors: sale side is 0; status draft. For admin approving: status becomes published.
+    // Special case: a trip that was in "new" (from the quick create
+    // form) and is now completing the Loading step must land in
+    // "draft" — that's the "Main Draft" the user's spec calls out.
+    const status = isSupervisor
+      ? "draft"
+      : isApproveMode
+        ? "published"
+        : editing
+          ? existingStatus === "new" || (isSupplier && existingStatus === "loading")
+            ? "draft"
+            : existingStatus || "published"
+          : "published";
+    const amount = hideSale ? 0 : saleAmount;
+    const saleTons = { qty, rate };
+    const purchaseTons = { qty: purchaseQty, rate: purchaseRate };
+    // DC persistence rule (client spec, Oct 2026): the typed/previewed
+    // serial is saved ONLY when this save lands the trip in a DC-worthy
+    // state (admin's direct "published" save / "completed"). Draft,
+    // loading and quick-create saves stay DC-less — the backend assigns
+    // the final serial atomically at Trip End, so a draft can never hold
+    // a number another trip later collides with. Editing a not-yet-
+    // complete trip keeps whatever it already had.
+    const dcWorthy = status === "completed" || status === "published";
+    // Canonical storage is the UNPADDED numeric string — leading zeros
+    // are stripped so a typed "09" can never duplicate an existing "9"
+    // (the two-digit look, DC 09, is display-only via formatDcNo).
+    const dcNorm = (() => {
+      const s = dcNo.trim();
+      return /^\d+$/.test(s) ? String(parseInt(s, 10)) : s;
+    })();
+    // An untouched preview on a NEW trip is sent blank: the server's atomic
+    // counter assigns that same serial (or the next free one if another
+    // device took it meanwhile) — never a jumped number.
+    const untouchedPreview = !editing && !dcTouchedRef.current;
+    const dcToSave = gstTrip || untouchedPreview ? "" : dcWorthy ? dcNorm : editing ? dcNorm : "";
+    const payload: any = {
+      customerId: customerId!,
+      materialId: materialId!,
+      vehicleId: vehicleId || null,
+      driverId: driverId || null,
+      dcNo: dcToSave,
+      ...(editing ? {} : { gstTrip }),
+      ...purchasePhotosPatch(purchasePhotos),
+      ...podItemsPatch(podItems),
+      siteLandmark,
+      loadingPointId: loadingPointId || null,
+      loadingPointName: selectedLp?.name || undefined,
+      loadingLat: selectedLp?.lat ?? null,
+      loadingLng: selectedLp?.lng ?? null,
+      deliveryLat: deliveryLat ?? null,
+      deliveryLng: deliveryLng ?? null,
+      deliveryAddress: deliveryAddress || null,
+      distanceKm: distanceKm ?? null,
+      quantity: hideSale ? 0 : parseFloat(saleTons.qty) || 0,
+      rate: hideSale ? 0 : parseFloat(saleTons.rate) || 0,
+      amount,
+      purchaseQuantity: purchaseTons.qty
+        ? parseFloat(purchaseTons.qty)
+        : undefined,
+      purchaseRate: purchaseTons.rate
+        ? parseFloat(purchaseTons.rate)
+        : undefined,
+      costPerUnit: undefined,
+      date: iso,
+      status,
+      // Persist payment source so the advance ledger knows whether to
+      // deduct this trip's purchase. Supervisors & drivers (Loading
+      // page) see the Payment Type picker and save their choice. When an
+      // ADMIN edits or PUBLISHES the trip, the original payment source
+      // is preserved verbatim — publishing must never hide/reset an
+      // advance-paid trip expense from the Advance Payment record.
+      // Only brand-new admin-authored trips default to "admin_paid".
+      paymentSource:
+        isSupervisor || isDriver
+          ? paymentSource
+          : editing
+            ? originalPaymentSource
+            : "admin_paid",
+      // Whose advance wallet the purchase draws from — pinned to the
+      // selected driver when a worker pays via Advance Payment;
+      // preserved verbatim on admin edits exactly like paymentSource.
+      advanceWalletDriverId:
+        isSupervisor || isDriver
+          ? paymentSource === "advance"
+            ? driverId
+            : null
+          : editing
+            ? originalAdvanceWalletDriverId
+            : null,
+      // Bill Type — inherited from the selected customer's Customer Type.
+      // Only written when the Sale section is on screen (admin
+      // saving/publishing sale details). Supervisor/driver Loading-step
+      // saves never touch it, so a saved value can't be wiped by a
+      // later partial save.
+      ...(!hideSale ? { billType: derivedBillType } : {}),
+      // If the purchase was paid via Pay Now (UPI QR scan) during this
+      // form session, carry the payment record with the save. On edit
+      // the flow already persisted it directly, so this rewrite is
+      // idempotent there.
+      ...(purchasePaidInfo ?? {}),
+    };
+    // Attribute the trip to whoever completes & saves this form. For
+    // brand-new trips that's the creator; for quick-created "new" trips
+    // (which never recorded a creator) the person capturing the loading
+    // details becomes the creator. Never overwrite an existing value, and
+    // never attribute in approve mode — the approving admin is not the
+    // creator, so a missing value stays missing there.
+    if (!isApproveMode) {
+      payload.createdByUserId = existingCreatedBy ?? (me?.id || null);
+    } else if (existingCreatedBy) {
+      payload.createdByUserId = existingCreatedBy;
+    }
+    if (isApproveMode) {
+      payload.approvedByUserId = me?.id || null;
+      payload.approvedAt = new Date().toISOString();
+    }
+    // Hard re-entrancy guard + saving popup (client request, Oct 2026):
+    // rapid double-taps must never create duplicate trips, and the user
+    // watches a clean centered popup while the backend write is in
+    // flight. New-trip saves only — edits/approvals keep the toast flow.
+    if (saveBusyRef.current) return;
+    saveBusyRef.current = true;
+    setSaving(true);
+    if (!editing) {
+      setSaveSynced(null);
+      setSaveModal("saving");
+    }
+    // Optional driver bhatta → write as its own LOAD-wise record linked to
+    // this trip. Multiple trips for the same driver on the same date create
+    // separate rows; re-saving this trip updates its own row via tripId.
+    // Best-effort: a failure here must not block the trip save.
+    const saveAllowance = async (
+      tripId: string | null,
+    ): Promise<{ amount: number; name: string } | null> => {
+      const amt = parseFloat(driverAllowance);
+      if (!driverId || !driverAllowance || isNaN(amt) || amt <= 0) return null;
+      try {
+        // Build YYYY-MM-DD from the visible DD-MM-YYYY field (not from the
+        // ISO string) so IST users never land on the previous UTC day.
+        const m = dateText.trim().match(/^(\d{1,2})-(\d{1,2})-(\d{4})$/);
+        const dayKey = m
+          ? `${m[3]}-${m[2].padStart(2, "0")}-${m[1].padStart(2, "0")}`
+          : iso.slice(0, 10);
+        const loadLabel = `${dcToSave ? `DC ${formatDcNo(dcToSave)}` : "Load"}${custName ? `  ${custName}` : ""}`;
+        await addBhatta({
+          driverId,
+          date: dayKey,
+          amount: amt,
+          tripId,
+          tripLabel: loadLabel,
+        });
+        return { amount: amt, name: driverName || "Driver" };
+      } catch {
+        /* bhatta is supplementary — trip save must not fail on this */
+        return null;
+      }
+    };
+    const bhattaToast = (saved: { amount: number; name: string } | null) =>
+      saved ? `  Bhatta ${formatCurrency(saved.amount)} added for ${saved.name}` : "";
+    const doSave = async () => {
+      if (editing && params.editId) {
+        await updateTrip(params.editId, payload);
+        // Driver completing their assigned load → stamp their name so
+        // the Trips card footer reads "Created by: {driver}" instead
+        // of the admin who created the (empty) New trip.
+        if (me?.role === "driver") {
+          await updateTrip(params.editId, {
+            loadingByUserId: me.id,
+            loadingByName: me.name,
+          });
+        }
+        const bhatta = await saveAllowance(params.editId);
+        toast.success(
+          `${isApproveMode ? "Trip approved & published ✅" : "Trip updated successfully"}${bhattaToast(bhatta)}`,
+        );
+        // Approved → straight to that customer's Ledger, where the trip
+        // appears with the same fade-in + "✓ New" as a freshly added one.
+        if (isApproveMode && customerId) {
+          markNewTrip(params.editId);
+          if (params.customerId === customerId && router.canGoBack()) router.back();
+          else router.replace(`/customer/${customerId}` as any);
+          return;
+        }
+        if (router.canGoBack()) router.back();
+        else router.replace("/(tabs)/trips");
+      } else {
+        // Same id the "+ Add Expenses" entries were linked to.
+        const created = await addTrip({ ...payload, id: newTripId });
+        tripDraft.clear();
+        // Rule A (client, Oct 2026): a direct full-form save is a
+        // complete trip, so the backend assigned its DC inside the
+        // create. The push is fire-and-forget, so retry briefly until
+        // the number lands, then write it locally for instant display.
+        // Offline → retries fail fast and the DC arrives with the next
+        // sync pull instead.
+        if (!isSupervisor && !gstTrip) {
+          for (let i = 0; i < 3; i++) {
+            try {
+              const dc = await apiAssignTripDc(created.id);
+              if (dc) {
+                await updateTrip(created.id, { dcNo: dc } as any);
+                break;
+              }
+            } catch {
+              await new Promise((r) => setTimeout(r, 1000));
+            }
+          }
+        }
+        const bhatta = await saveAllowance(created.id);
+        // Notify admins in the tenant when a supervisor saves a draft
+        // trip so the admin can jump to Trips → Drafts and approve it.
+        if (isSupervisor) {
+          const custName = customers.find((c) => c.id === customerId)?.name || "a customer";
+          try {
+            await pushSystemNotification({
+              kind: "draft_trip_created",
+              title: "New draft trip pending approval",
+              body: `${me?.name || "Supervisor"} added a trip for ${custName} — tap to review`,
+              href: "/(tabs)/trips",
+              targetRole: "admin",
+              excludeUserIds: me?.id ? [me.id] : undefined,
+            });
+          } catch {
+            /* swallow — notification is best-effort */
+          }
+        }
+        void created;
+        void bhatta;
+        // Sync status (client request, Oct 2026): claim "synced" ONLY
+        // when the create actually reached the backend — a trip sitting
+        // in the offline outbox is honestly reported as pending.
+        markNewTrip(created.id);
+        savedTripIdRef.current = created.id;
+        const pending = await isEntityPending("trips", created.id);
+        setSaveSynced(!pending);
+        setSaveModal("success");
+      }
+    };
+    try {
+      await doSave();
+    } catch (err: any) {
+      if (err instanceof StorageQuotaError || err?.name === "StorageQuotaError") {
+        // Offer one-tap recovery: remove all old bill photos and retry.
+        appAlert(
+          "Storage is full",
+          "Bill photos have filled up your device storage. Remove all saved bill photos to free space and save this trip?",
+          [
+            {
+              text: "Cancel",
+              style: "cancel",
+              onPress: () => {
+                if (!editing) setSaveModal("error");
+              },
+            },
+            {
+              text: "Free space & Save",
+              style: "destructive",
+              onPress: async () => {
+                setSaving(true);
+                if (!editing) setSaveModal("saving");
+                try {
+                  const removed = await clearAllBillPhotos();
+                  toast.success(
+                    `Freed space by removing ${removed} old bill photo${removed === 1 ? "" : "s"}`,
+                  );
+                  await doSave();
+                } catch (e: any) {
+                  if (!editing) {
+                    setSaveModal("error");
+                  } else {
+                    toast.error(
+                      e?.message || "Still couldn't save. Try deleting older trips.",
+                    );
+                  }
+                } finally {
+                  setSaving(false);
+                }
+              },
+            },
+          ],
+        );
+      } else if (!editing) {
+        // Never show the green success popup for a failed save — the red
+        // error card offers a guarded Retry that re-runs THIS save (the
+        // busy-ref blocks parallel duplicates).
+        setSaveModal("error");
+      } else {
+        toast.error(err?.message || "Couldn't save trip. Please try again.");
+      }
+    } finally {
+      setSaving(false);
+      saveBusyRef.current = false;
+    }
+  };
+
+  // Post-save navigation for the new-trip popup's OK button (client
+  // request, Oct 2026): land back where the trip was started — trips
+  // added from a customer page return to THAT customer so the fresh
+  // trip shows in their list immediately; trips started elsewhere go
+  // to the Trips tab (overview).
+  // After save → the selected customer's Ledger (new trip fades in there).
+  // `convert` also opens that ledger's Convert-to-Invoice sheet for this
+  // trip; GST vs Bill of Supply follows the customer automatically.
+  const savedTripIdRef = useRef<string | null>(null);
+  const onSavePopupOk = (convert = false) => {
+    setSaveModal("hidden");
+    const cid = customerId;
+    if (convert && savedTripIdRef.current) markConvertTrip(savedTripIdRef.current);
+    if (cid && !editing && !isSupervisor) {
+      if (params.customerId === cid && router.canGoBack()) router.back();
+      else router.replace(`/customer/${cid}` as any);
+      return;
+    }
+    if (params.customerId) {
+      if (router.canGoBack()) router.back();
+      else router.replace(`/customer/${params.customerId}`);
+    } else {
+      try {
+        if (router.canDismiss?.()) router.dismissAll();
+      } catch {
+        /* noop */
+      }
+      router.replace("/(tabs)/trips");
+    }
+  };
+
+  return (
+    <View style={{ flex: 1, backgroundColor: colors.surfaceSecondary }}>
+      <ScreenHeader
+        title={
+          isApproveMode
+            ? "Approve Trip"
+            : isLoadingStep
+              ? "Loading"
+              : editing
+                ? existingStatus === "draft"
+                  ? "Edit Draft"
+                  : "Edit Trip"
+                : isSupervisor
+                  ? "Add Trip (Draft)"
+                  : "Add Trip"
+        }
+        subtitle={
+          isApproveMode
+            ? "Enter Sale Qty & Rate to publish"
+            : isLoadingStep
+              ? isSupplier
+                ? "Enter trip details — sale added later"
+                : "Capture load details — sale added later"
+              : isSupervisor
+                ? "Sale details will be added by Admin"
+                : editing
+                  ? "Update delivery details"
+                  : "Log a new delivery"
+        }
+      />
+      <KeyboardAvoidingView
+        style={{ flex: 1 }}
+        behavior={Platform.OS === "ios" ? "padding" : "height"}
+      >
+        <KeyboardAwareScrollView
+          bottomOffset={120}
+          ref={scrollRef}
+          onScroll={(ev) => {
+            scrollY.current = ev.nativeEvent.contentOffset.y;
+          }}
+          scrollEventThrottle={32}
+          contentContainerStyle={{ padding: spacing.lg, paddingBottom: 160 }}
+          keyboardShouldPersistTaps="handled"
+        >
+          <View ref={anchorRef("customer")} collapsable={false} />
+          <SelectRow
+            testID="add-trip-customer"
+            icon="person-outline"
+            label="Customer *"
+            value={custName}
+            placeholder="Select customer"
+            onPress={() => setShowCust(true)}
+            error={errors.customer}
+            locked={isLoadingStep}
+          />
+          {!editing && customerId ? (
+            <PendingDraftBanner customerName={custName || "This customer"} trips={pendingForCustomer} />
+          ) : null}
+          {/* DC Date + DC No side-by-side (50/50) — same inputs, just
+              sharing one row so the form stays shorter on phones. */}
+          <View ref={anchorRef("date")} collapsable={false} />
+          <View style={styles.dcRow}>
+            <View style={styles.dcCol}>
+              <DateField
+                testID="add-trip-date"
+                icon="calendar-outline"
+                label="DC Date *"
+                value={dateText}
+                onChange={setDateText}
+              />
+            </View>
+            {gstTrip ? null : (
+            <View style={styles.dcCol}>
+              {/* DC / No is PRE-FILLED with the next running serial and
+                  stays editable (client request, Oct 2026) — the admin
+                  can overtype it; validation keeps it numeric + unique.
+                  The number becomes final only at Trip End; draft saves
+                  send no DC at all. */}
+              <Field
+                testID="add-trip-dcno"
+                icon="document-text-outline"
+                label="DC / No"
+                placeholder="Auto"
+                value={dcNo}
+                onChangeText={(v) => {
+                  dcTouchedRef.current = true;
+                  setDcNo(v.replace(/[^\d]/g, "").slice(0, 6));
+                  if (errors.dcNo)
+                    setErrors((e) => ({ ...e, dcNo: undefined }));
+                }}
+                keyboardType="number-pad"
+                mono
+                style={{ fontWeight: "700" }}
+                error={errors.dcNo}
+              />
+            </View>
+            )}
+          </View>
+          {gstTrip ? (
+            <View style={styles.gstDcNote} testID="add-trip-gst-dc-note">
+              <Ionicons name="information-circle-outline" size={16} color={colors.brandPrimary} />
+              <Text style={styles.gstDcNoteText}>
+                GST customer — billed through GST Invoice, DC not needed
+              </Text>
+            </View>
+          ) : null}
+          {/* Order (client request, Jun 2026): Customer → DC Date → DC No
+              → Material → Vehicle → Driver. Same single pickers as before,
+              only moved here (no duplicates). Driver bhatta renders right
+              under Driver once a driver is selected. */}
+          <View ref={anchorRef("material")} collapsable={false} />
+          <SelectRow
+            testID="add-trip-material"
+            icon="cube-outline"
+            label="Material *"
+            value={matName}
+            placeholder="Select material"
+            onPress={() => setShowMat(true)}
+            error={errors.material}
+            locked={isLoadingStep}
+          />
+          {/* Vehicle — OPTIONAL single picker field (client request,
+              Oct 2026 — Add Trip page ONLY). No side ➕ button: a new
+              number is created from inside the dropdown itself — typing
+              an unknown number in the search box shows a "+ Add "…"" row
+              that auto-saves it to the Vehicles list and selects it. */}
+          {canVehicles ? (
+          <SelectRow
+            testID="add-trip-vehicle"
+            icon="bus-outline"
+            label="Vehicle"
+            value={vehNum}
+            placeholder="Select vehicle (optional)"
+            onPress={() => setShowVeh(true)}
+            error={errors.vehicle}
+          />
+          ) : null}
+          <View ref={anchorRef("driver")} collapsable={false} />
+          {showDriverSection ? (
+            <SelectRow
+            testID="add-trip-driver"
+            icon="id-card-outline"
+            label="Driver *"
+            value={driverName}
+            placeholder="Select driver"
+            onPress={() => setShowDriver(true)}
+            error={errors.driver}
+            locked={isDriver}
+          />
+          ) : null}
+          {/* Driver bhatta — directly under Driver, rendered ONLY once a
+              driver is selected. On Save the amount is written as that
+              driver's bhatta record (save logic unchanged). */}
+          {showDriverSection && driverId ? (
+            <View style={styles.allowanceBox}>
+              {/* Cancel Field's own bottom margin so the box padding is
+                  even above and below the input. */}
+              <View style={{ marginBottom: -spacing.md }}>
+              <Field
+                testID="add-trip-allowance"
+                icon="cash-outline"
+                label={
+                  driverName
+                    ? `Bhatta for ${driverName} (optional)`
+                    : "Bhatta (optional)"
+                }
+                placeholder="Enter amount"
+                value={driverAllowance}
+                onChangeText={(v) => {
+                  setDriverAllowance(v.replace(/[^\d.]/g, ""));
+                  // Manual edit takes ownership — the driver-switch
+                  // re-resolution must not overwrite what the admin typed.
+                  setAllowanceLocked(false);
+                }}
+                keyboardType="decimal-pad"
+                mono
+              />
+              </View>
+            </View>
+          ) : null}
+          {/* --- Route & distance section — Loading Point, Site Location
+              and Distance inside one bordered container (like the Purchase
+              Quantity card). Delivery coords auto-fill from the customer's
+              saved site pin, so there's no separate Delivery Location
+              input. ------------------------------------------- */}
+          {!isSupplier ? (
+          <View style={styles.groupCard}>
+            <View style={[styles.gpsRow, { marginBottom: 0 }]}>
+              <View style={styles.gpsCol}>
+                <Text style={styles.gpsLabel}>
+                  Loading Point
+                </Text>
+                <Pressable
+                  testID="add-trip-loading-point"
+                  onPress={() => setShowLoadingMap(true)}
+                  style={({ pressed }) => [
+                    styles.gpsPicker,
+                    pressed && { opacity: 0.85 },
+                  ]}
+                >
+                  <Ionicons name="map" size={16} color={colors.brand} />
+                  <Text
+                    style={[
+                      styles.gpsPickerText,
+                      !selectedLp && styles.gpsPickerPlaceholder,
+                    ]}
+                    numberOfLines={1}
+                  >
+                    {selectedLp?.name || "Tap to pick on map"}
+                  </Text>
+                  <Ionicons name="chevron-forward" size={14} color={colors.muted} />
+                </Pressable>
+              </View>
+
+              <Pressable
+                testID="add-trip-swap-locations"
+                onPress={onSwapLocations}
+                style={({ pressed }) => [
+                  styles.swapBtn,
+                  pressed && { opacity: 0.8 },
+                ]}
+                hitSlop={6}
+              >
+                <Ionicons name="swap-horizontal" size={18} color="#B45309" />
+              </Pressable>
+
+              <View style={styles.gpsCol}>
+                <Text style={styles.gpsLabel}>
+                  Site Location
+                </Text>
+                <Pressable
+                  testID="add-trip-sitelocation"
+                  onPress={() => setShowDeliveryMap(true)}
+                  style={({ pressed }) => [
+                    styles.gpsPicker,
+                    pressed && { opacity: 0.85 },
+                  ]}
+                >
+                  <Ionicons
+                    name={
+                      deliveryLat != null && deliveryLng != null
+                        ? "location"
+                        : "map"
+                    }
+                    size={16}
+                    color={
+                      deliveryLat != null && deliveryLng != null
+                        ? colors.success
+                        : colors.brand
+                    }
+                  />
+                  <Text
+                    style={[
+                      styles.gpsPickerText,
+                      deliveryLat == null && styles.gpsPickerPlaceholder,
+                    ]}
+                    numberOfLines={1}
+                  >
+                    {deliveryAddress
+                      ? deliveryAddress.split(",").slice(0, 2).join(",")
+                      : deliveryLat != null && deliveryLng != null
+                        ? `${deliveryLat.toFixed(4)}, ${deliveryLng.toFixed(4)}`
+                        : "Tap to pick on map"}
+                  </Text>
+                  {deliveryLat != null && deliveryLng != null ? (
+                    <Pressable
+                      onPress={onClearDelivery}
+                      hitSlop={8}
+                      testID="add-trip-clear-sitelocation"
+                    >
+                      <Ionicons
+                        name="close-circle"
+                        size={14}
+                        color={colors.muted}
+                      />
+                    </Pressable>
+                  ) : (
+                    <Ionicons name="chevron-forward" size={14} color={colors.muted} />
+                  )}
+                </Pressable>
+              </View>
+            </View>
+
+            <View
+              style={[
+                styles.distanceBar,
+                { marginBottom: 0, marginTop: spacing.sm },
+              ]}
+            >
+            <View style={styles.distanceIconWrap}>
+              <Ionicons name="analytics" size={16} color={colors.brand} />
+            </View>
+            <Text style={styles.distanceLabel}>Distance</Text>
+            <Text style={styles.distanceValue} numberOfLines={1}>
+              {distanceKm != null ? `${distanceKm} KM` : "—"}
+            </Text>
+            {distanceKm != null ? (
+              <Pressable
+                testID="add-trip-direction"
+                onPress={() => setShowRouteMap(true)}
+                hitSlop={6}
+                style={({ pressed }) => [
+                  styles.directionBtn,
+                  pressed && { opacity: 0.85 },
+                ]}
+              >
+                <Ionicons name="navigate" size={13} color="#FFFFFF" />
+                <Text style={styles.directionBtnText}>Direction</Text>
+              </Pressable>
+            ) : (
+              <View style={styles.pendingBadge}>
+                <Text style={styles.pendingBadgeText}>
+                  Pick Loading Point + Site
+                </Text>
+              </View>
+            )}
+            </View>
+          </View>
+          ) : null}
+
+          {/* Site Location text — same "Tap to pick a recent location"
+              picker the Create New Trip page uses, placed right under the
+              GPS route card (client request, Oct 2026). Picking or typing
+              writes into siteLandmark; the GPS pin above still auto-fills
+              it when empty. */}
+          <View ref={anchorRef("site")} collapsable={false} />
+          {siteTyped ? (
+            <View>
+              <Field
+                testID="add-trip-site"
+                icon="business-outline"
+                label="Site Location *"
+                placeholder="Enter Site Location"
+                value={siteLandmark}
+                onChangeText={(v) => {
+                  setSiteLandmark(v);
+                  if (errors.site)
+                    setErrors((e) => ({ ...e, site: undefined }));
+                }}
+                error={errors.site}
+              />
+              {pastSites.length > 0 ? (
+                <Pressable
+                  testID="add-trip-site-back-to-list"
+                  onPress={() => setSiteTyped(false)}
+                  hitSlop={6}
+                  style={({ pressed }) => [
+                    styles.siteBackLink,
+                    pressed && { opacity: 0.7 },
+                  ]}
+                >
+                  <Ionicons name="list" size={12} color={colors.brand} />
+                  <Text style={styles.siteBackLinkText}>
+                    Pick from recent locations
+                  </Text>
+                </Pressable>
+              ) : null}
+            </View>
+          ) : (
+            <SelectRow
+              testID="add-trip-site"
+              icon="business-outline"
+              label="Site Location *"
+              value={siteLandmark}
+              placeholder="Tap to pick a recent location"
+              onPress={() => setShowSitePicker(true)}
+              error={errors.site}
+              locked={isLoadingStep}
+            />
+          )}
+          {/* Load expenses (Jun 2026) — "+ Add Expenses" opens the
+              existing Expenses page linked to this load; the total of the
+              linked entries is deducted once from Net Profit. */}
+          <View style={styles.groupCard} testID="add-trip-expenses">
+            <View style={styles.expHeader}>
+              <Text style={styles.expTitle}>EXPENSES</Text>
+              <Text
+                style={[styles.expTotal, totalExpenses === 0 && { color: colors.muted }]}
+                testID="add-trip-expenses-total"
+              >
+                Total {formatCurrency(totalExpenses)}
+                {tripExpenses.count > 0 ? ` · ${tripExpenses.count}` : ""}
+              </Text>
+            </View>
+            <Pressable
+              testID="add-trip-add-expenses"
+              onPress={() =>
+                router.push({
+                  pathname: "/add-expense",
+                  params: {
+                    tripId: expLinkId,
+                    tripLabel: [dcNo ? `DC ${formatDcNo(dcNo)}` : "", custName || ""]
+                      .filter(Boolean)
+                      .join("  "),
+                    // Expense dated on the trip's DC date (same P&L day).
+                    date: dateText,
+                  },
+                })
+              }
+              style={({ pressed }) => [styles.addExpBtn, pressed && { opacity: 0.8 }]}
+            >
+              <Ionicons name="add-circle-outline" size={18} color={colors.brandPrimary} />
+              <Text style={styles.addExpText}>Add Expenses</Text>
+            </Pressable>
+          </View>
+          {/* Purchase section (entered first) — the exact card lives in
+              src/PurchaseQuantityCard.tsx so the Loading bottom sheet
+              renders the identical inputs (ⓘ info icon, M.Ton/KG unit
+              toggle, Weigh Slip + Royalty / E-Way Bill photos, quantity
+              & rate fields, Total Cost pill). No copies, one source. */}
+          <PurchaseQuantityCard
+            withIcons
+            showPayNow={false}
+            purchaseQty={purchaseQty}
+            purchaseRate={purchaseRate}
+            onChangePurchaseQty={(v) => {
+              setPurchaseQty(v);
+              // Auto-mirror to sale unless user has manually changed sale
+              if (!saleQtyManual) setQty(v);
+              if (errors.purchaseQuantity)
+                setErrors((e) => ({ ...e, purchaseQuantity: undefined }));
+            }}
+            onChangePurchaseRate={(v) => {
+              setPurchaseRate(v);
+              if (errors.purchaseRate)
+                setErrors((e) => ({ ...e, purchaseRate: undefined }));
+            }}
+            purchasePhotos={purchasePhotos}
+            onChangePurchasePhotos={setPurchasePhotos}
+            qtyError={errors.purchaseQuantity}
+            rateError={errors.purchaseRate}
+            tripId={editing && params.editId ? String(params.editId) : undefined}
+            onPurchasePaid={setPurchasePaidInfo}
+          >
+            {showPaymentType ? (
+              <View style={styles.paymentSourceWrap} testID="payment-source">
+                <View style={styles.paymentHeaderRow}>
+                  <Text style={styles.paymentSourceLabel}>Payment Type</Text>
+                  <Text style={styles.advanceBalPill}>
+                    Balance: {formatCurrency(paymentTypeBalance ?? 0)}
+                  </Text>
+                </View>
+                <View style={styles.paymentSourceRow}>
+                  <Pressable
+                    testID="payment-source-advance"
+                    onPress={() => setPaymentSource("advance")}
+                    style={[
+                      styles.paymentSourceBtn,
+                      paymentSource === "advance" &&
+                        styles.paymentSourceBtnActive,
+                    ]}
+                  >
+                    <Text
+                      style={[
+                        styles.paymentSourceText,
+                        paymentSource === "advance" &&
+                          styles.paymentSourceTextActive,
+                      ]}
+                    >
+                      Advance Payment
+                    </Text>
+                  </Pressable>
+                  <Pressable
+                    testID="payment-source-admin"
+                    onPress={() => setPaymentSource("admin_paid")}
+                    style={[
+                      styles.paymentSourceBtn,
+                      paymentSource === "admin_paid" &&
+                        styles.paymentSourceBtnActive,
+                    ]}
+                  >
+                    <Text
+                      style={[
+                        styles.paymentSourceText,
+                        paymentSource === "admin_paid" &&
+                          styles.paymentSourceTextActive,
+                      ]}
+                    >
+                      Company Payment
+                    </Text>
+                  </Pressable>
+                </View>
+                {paymentSource === "advance" &&
+                paymentTypeBalance !== null &&
+                purchaseAmount > paymentTypeBalance ? (
+                  <Text style={styles.paymentSourceWarn}>
+                    ⚠️ Insufficient Advance Balance{"\n"}
+                    You only have {formatCurrency(paymentTypeBalance)}{" "}
+                    available.{"\n"}
+                    Ask your admin for a fresh advance of{" "}
+                    {formatCurrency(purchaseAmount - paymentTypeBalance)} or
+                    switch to Company Payment.
+                  </Text>
+                ) : (
+                  <Text style={styles.paymentSourceHint}>
+                    {paymentSource === "advance"
+                      ? `${formatCurrency(purchaseAmount)} will be deducted from your advance balance.`
+                      : "This trip won't touch your advance balance — company paid the seller directly."}
+                  </Text>
+                )}
+              </View>
+            ) : null}
+          </PurchaseQuantityCard>
+
+          {/* Sale section — hidden for supervisors and on Edit Draft */}
+          {hideSale || isDraftEdit ? null : (
+          <View style={styles.groupCard}>
+            <View style={styles.saleBadgeRow}>
+              <View style={[styles.groupBadge, { backgroundColor: colors.success }]}>
+                <Text style={styles.groupBadgeText}>SALE QUANTITY</Text>
+              </View>
+              {/* Bill Type ⓘ — opens the details popup. The Bill Type itself
+                  is inherited from the customer's Customer Type (New Customer
+                  page); intentionally no text label shown here. */}
+              <Pressable
+                testID="bill-type-info"
+                onPress={() => setShowBillTypeInfo(true)}
+                hitSlop={10}
+                accessibilityRole="button"
+                accessibilityLabel="Bill Type details"
+                style={styles.saleInfoIcon}
+              >
+                <Ionicons
+                  name="information-circle-outline"
+                  size={18}
+                  color={colors.brandPrimary}
+                />
+              </Pressable>
+            </View>
+            {/* Bill Type details popup — opened from the ⓘ icon above. */}
+            <Modal
+        statusBarTranslucent
+        navigationBarTranslucent
+              visible={showBillTypeInfo}
+              transparent
+              animationType="fade"
+              onRequestClose={() => setShowBillTypeInfo(false)}
+            >
+              <Pressable
+                style={styles.infoBackdrop}
+                onPress={() => setShowBillTypeInfo(false)}
+              >
+                <Pressable style={styles.infoCard} onPress={() => {}}>
+                  <View style={styles.infoHeader}>
+                    <Ionicons
+                      name="information-circle"
+                      size={22}
+                      color={colors.brandPrimary}
+                    />
+                    <Text style={styles.infoTitle}>Bill Type</Text>
+                  </View>
+                  <Text style={styles.infoText}>
+                    <Text style={styles.infoStrong}>Non-GST Bill</Text> — a
+                    regular bill without GST. These trips appear under the
+                    Non-GST tab on the All Trips page.
+                  </Text>
+                  <Text style={styles.infoText}>
+                    <Text style={styles.infoStrong}>GST Bill</Text> — a tax
+                    invoice with GST. These trips appear under the GST tab and
+                    can be converted into a GST invoice from the
+                    customer&rsquo;s ledger page.
+                  </Text>
+                  <Text style={styles.infoText}>
+                    Bill Type is not chosen per trip — it is inherited
+                    automatically from the customer&rsquo;s{" "}
+                    <Text style={styles.infoStrong}>Customer Type</Text> (set
+                    on the New Customer page). To change it, edit the
+                    customer.
+                  </Text>
+                  <View style={styles.infoCurrent}>
+                    <Text style={styles.infoCurrentText}>
+                      This trip:{" "}
+                      {derivedBillType === "gst" ? "GST Bill" : "Non-GST Bill"}
+                      {custName ? `  ${custName}` : ""}
+                    </Text>
+                  </View>
+                  <Button
+                    testID="bill-type-info-close"
+                    label="Got it"
+                    onPress={() => setShowBillTypeInfo(false)}
+                    fullWidth
+                  />
+                </Pressable>
+              </Pressable>
+            </Modal>
+            <View ref={anchorRef("quantity")} collapsable={false} />
+            <View style={styles.row}>
+              <View style={{ flex: 1 }}>
+                <Field
+                  testID="add-trip-qty"
+                  icon="scale-outline"
+                  label="Quantity *"
+                  placeholder="0.00"
+                  value={qty}
+                  onChangeText={(v) => {
+                    setQty(v);
+                    // User is manually editing sale qty — break the auto-link
+                    setSaleQtyManual(true);
+                    if (errors.quantity)
+                      setErrors((e) => ({ ...e, quantity: undefined }));
+                  }}
+                  keyboardType="decimal-pad"
+                  mono
+                  error={errors.quantity}
+                />
+              </View>
+              <View style={{ width: spacing.md }} />
+              <View style={{ flex: 1 }}>
+                <Field
+                  testID="add-trip-rate"
+                  icon="pricetag-outline"
+                  label="Rate (₹) *"
+                  placeholder="0.00"
+                  value={rate}
+                  onChangeText={(v) => {
+                    setRate(v);
+                    if (errors.rate)
+                      setErrors((e) => ({ ...e, rate: undefined }));
+                  }}
+                  keyboardType="decimal-pad"
+                  mono
+                  error={errors.rate}
+                />
+              </View>
+            </View>
+            <View style={[styles.totalPill, { backgroundColor: "#DCFCE7", borderColor: "#86EFAC" }]}>
+              <Text style={[styles.totalPillLabel, { color: colors.success }]}>
+                Total Amount
+              </Text>
+              <Text testID="add-trip-amount" style={[styles.totalPillValue, { color: colors.success }]}>
+                {formatCurrency(saleAmount)}
+              </Text>
+            </View>
+            {/* Net Profit = Sale Amount − Purchase Cost − Trip Expenses. Live:
+                recomputed from the same memos as the two pills above. */}
+            {(() => {
+              // No sale rate typed yet → no Profit/Loss row (avoids a
+              // misleading red "Loss" before the admin enters the rate).
+              if (!(parseFloat(rate) > 0)) return null;
+              const profit = +(saleAmount - purchaseAmount - totalExpenses).toFixed(2);
+              const loss = profit < 0;
+              const tone = loss ? colors.error : colors.success;
+              return (
+                <View
+                  testID="add-trip-net-profit"
+                  style={[
+                    styles.totalPill,
+                    styles.profitPill,
+                    loss
+                      ? { backgroundColor: "#FEF2F2", borderColor: "#FECACA" }
+                      : { backgroundColor: "#F0FDF4", borderColor: "#BBF7D0" },
+                  ]}
+                >
+                  <View style={{ flex: 1, minWidth: 0 }}>
+                    <Text style={[styles.totalPillLabel, { color: tone }]}>
+                      {loss ? "Loss" : "Net Profit"}
+                    </Text>
+                  </View>
+                  <Text testID="add-trip-net-profit-value" style={[styles.totalPillValue, { color: tone }]}>
+                    {loss ? "−" : ""}
+                    {formatCurrency(Math.abs(profit))}
+                  </Text>
+                </View>
+              );
+            })()}
+            {/* Optional POD (proof-of-delivery) photo on the sale card
+                (client request, Oct 2026) — same podPhoto field the End
+                Trip sheet writes; whichever is set last wins. */}
+            <View style={{ marginTop: spacing.md }}>
+              <MultiPhotoField
+                testID="add-trip-pod-photo"
+                label="POD Photos (Optional)"
+                titlePrefix="POD"
+                items={podItems}
+                onChange={setPodItems}
+              />
+            </View>
+          </View>
+          )}
+
+          {/* Driver + bhatta — hidden when the Drivers module is toggled
+              off for this user. On edit, the trip's existing driverId is
+              kept as-is in state, so saving never wipes it. Drivers see
+              this section too (Loading step); their own driver row is
+              locked so they can't reassign the load. */}
+          {/* Driver Advance box (Give/Use advance inside the trip form)
+              removed per client request (Oct 2026) — advances are given
+              from the Advances page only. */}
+        </KeyboardAwareScrollView>
+        <View style={[styles.footer, { paddingBottom: insets.bottom + spacing.sm }]}>
+          <Button
+            testID="add-trip-save"
+            // No inline "Saving..." label (client request, Oct 2026) —
+            // the centered popup communicates progress instead. Disabled
+            // for the entire save so double-taps can't duplicate trips.
+            label={
+              isApproveMode
+                ? "Approve & Publish"
+                : editing
+                  ? existingStatus === "new" || (isSupplier && existingStatus === "loading")
+                    ? "Save & Move to Draft"
+                    : existingStatus === "draft"
+                      ? "Save Draft"
+                      : "Update Trip"
+                  : isSupervisor
+                    ? "Save as Draft"
+                    : "Save Trip"
+            }
+            onPress={onSave}
+            disabled={saving || saveModal === "saving"}
+            fullWidth
+          />
+        </View>
+      </KeyboardAvoidingView>
+
+      {/* Save progress / result popup (client request, Oct 2026): a clean
+          centered white card replaces the old inline "Saving..." label.
+          saving → blue spinner while the write is genuinely in flight;
+          success → green check ONLY after the save completed, with an
+          honest sync line; error → red card with a guarded Retry. */}
+      <ActionPopup
+        visible={saveModal === "success" || saveModal === "error"}
+        testID="trip-save-popup"
+        variant={
+          saveModal === "saving"
+            ? "loading"
+            : saveModal === "success"
+              ? "success"
+              : "error"
+        }
+        title={
+          saveModal === "saving"
+            ? "Saving Trip…"
+            : saveModal === "success"
+              ? "Trip Added Successfully!"
+              : "Failed to save trip"
+        }
+        message={
+          saveModal === "saving"
+            ? "Please wait while we save your trip details."
+            : saveModal === "success"
+              ? "1 new trip has been saved."
+              : "Failed to save trip. Please try again."
+        }
+        onRequestClose={() => {
+          // Dismissible only from a terminal state — never mid-save.
+          if (saveModal === "success") onSavePopupOk();
+          else if (saveModal === "error") setSaveModal("hidden");
+        }}
+        buttons={
+          saveModal === "success"
+            ? [
+                {
+                  label: customerId && !editing && !isSupervisor ? "View Ledger" : "OK",
+                  onPress: () => onSavePopupOk(),
+                  testID: "trip-save-ok",
+                },
+                // Billable trip (sale entered, admin) → one tap to invoice it.
+                ...(customerId && !editing && !isSupervisor && !isLoadingStep
+                  ? [{ label: !bizNonGst && isGstCustomer(customers.find((c) => c.id === customerId)) ? "Create INV" : "Create BOS", tone: "cancel" as const, onPress: () => onSavePopupOk(true), testID: "trip-save-invoice" }]
+                  : []),
+              ]
+            : saveModal === "error"
+              ? [
+                  { label: "Cancel", tone: "cancel", onPress: () => setSaveModal("hidden"), testID: "trip-save-cancel" },
+                  { label: "Retry", onPress: () => onSave(), testID: "trip-save-retry" },
+                ]
+              : []
+        }
+      >
+        {saveModal === "success" ? (
+          <Text
+            style={[
+              styles.saveSync,
+              saveSynced ? styles.saveSyncOk : styles.saveSyncPending,
+            ]}
+          >
+            {saveSynced
+              ? "Trip synced successfully"
+              : "Saved on this device — will sync to other devices when back online"}
+          </Text>
+        ) : null}
+      </ActionPopup>
+
+      <PickerModal
+        visible={showCust}
+        onClose={() => setShowCust(false)}
+        title="Select Customer"
+        options={customers.map((c) => ({ id: c.id, label: c.name, hint: customerPickerHint(c) }))}
+        onSelect={(id) => {
+          setCustomerId(id);
+          setErrors((e) => ({ ...e, customer: undefined }));
+        }}
+        emptyText="No customers yet"
+        onAddNew={
+          !isSupervisor || me?.permissions?.canAddCustomer !== false
+            ? () => {
+                pickedFromHereRef.current = true;
+                router.push({
+                  pathname: "/add-customer",
+                  params: { pickerReturn: "1" },
+                });
+              }
+            : undefined
+        }
+      />
+      {/* Site Location picker — previously-used locations, newest first.
+          "Type new…" switches the field into free-text mode. The ✕ per
+          row removes stale entries (persisted, shared with Create New
+          Trip). */}
+      <PickerModal
+        visible={showSitePicker}
+        onClose={() => setShowSitePicker(false)}
+        title="Site Location"
+        options={[
+          { id: "__type_new__", label: "Type new location…" },
+          ...pastSites.map((s) => ({ id: s, label: s })),
+        ]}
+        onSelect={(id) => {
+          setShowSitePicker(false);
+          if (id === "__type_new__") {
+            setSiteTyped(true);
+            return;
+          }
+          setSiteLandmark(id);
+          setSiteTyped(false);
+          setErrors((e) => ({ ...e, site: undefined }));
+        }}
+        onRemoveOption={hideSite}
+        emptyText="No past locations yet — type a new one"
+        testID="picker-add-trip-site"
+      />
+      <PickerModal
+        visible={showMat}
+        onClose={() => setShowMat(false)}
+        title="Select Material"
+        options={materials.map((m) => ({ id: m.id, label: m.name }))}
+        onSelect={(id) => {
+          setMaterialId(id);
+          setErrors((e) => ({ ...e, material: undefined }));
+        }}
+        emptyText="No materials yet"
+        onAddNew={
+          !isSupervisor || me?.permissions?.canAccessMaterials !== false
+            ? () =>
+                router.push({
+                  pathname: "/add-material",
+                  params: { pickerReturn: "1" },
+                })
+            : undefined
+        }
+      />
+      <PickerModal
+        visible={showVeh}
+        onClose={() => setShowVeh(false)}
+        title="Select Vehicle"
+        options={vehicles.map((v) => ({ id: v.id, label: v.number }))}
+        onSelect={(id) => {
+          setVehicleId(id);
+          setErrors((e) => ({ ...e, vehicle: undefined }));
+        }}
+        emptyText="No vehicles yet"
+        // Quick-create: typing an unknown number in the picker search
+        // shows "+ Add "…"" — tapping it saves the number to the
+        // Vehicles list and selects it for this trip.
+        onCreateFromQuery={
+          !isSupervisor || me?.permissions?.canAddVehicle !== false
+            ? async (text) => {
+                const num = text.trim().toUpperCase();
+                if (!num) return;
+                const hit = vehicles.find(
+                  (v) => v.number.trim().toUpperCase() === num,
+                );
+                if (hit) {
+                  setVehicleId(hit.id);
+                  return;
+                }
+                try {
+                  const v = await addVehicle(num);
+                  setVehicles((vs) => [...vs, v]);
+                  setVehicleId(v.id);
+                } catch {
+                  toast.show(
+                    "Couldn't save the vehicle number — try again",
+                    "error",
+                  );
+                }
+              }
+            : undefined
+        }
+        onAddNew={
+          !isSupervisor || me?.permissions?.canAddVehicle !== false
+            ? () =>
+                router.push({
+                  pathname: "/add-vehicle",
+                  params: { pickerReturn: "1" },
+                })
+            : undefined
+        }
+      />
+      <PickerModal
+        visible={showDriver}
+        onClose={() => setShowDriver(false)}
+        title="Select Driver"
+        options={drivers
+          .filter((d) => !d.disabled || d.id === driverId)
+          .map((d) => ({
+            id: d.id,
+            label: d.name,
+            hint: d.phone,
+          }))}
+        onSelect={(id) => {
+          setDriverId(id);
+          setErrors((e) => ({ ...e, driver: undefined }));
+        }}
+        emptyText="No drivers yet"
+        onAddNew={
+          !isSupervisor || me?.permissions?.canAddDriver !== false
+            ? () =>
+                router.push({
+                  pathname: "/add-driver",
+                  params: { pickerReturn: "1" },
+                })
+            : undefined
+        }
+      />
+      <PickerModal
+        visible={showLoadingPointPicker}
+        onClose={() => setShowLoadingPointPicker(false)}
+        title="Select Loading Point"
+        options={loadingPoints.map((lp) => ({
+          id: lp.id,
+          label: lp.name,
+          hint:
+            lp.lat != null && lp.lng != null
+              ? `${lp.lat.toFixed(4)}, ${lp.lng.toFixed(4)}`
+              : "No GPS pin",
+        }))}
+        onSelect={(id) => setLoadingPointId(id)}
+        emptyText="No loading points yet — tap 'Use current location' above"
+        headerAction={{
+          label: "Use current location",
+          hint: "Auto-save this spot as a new loading point",
+          icon: <Ionicons name="locate" size={16} color={colors.success} />,
+          loading: capturingLoading,
+          onPress: onUseCurrentLocationForLoadingPoint,
+          testID: "picker-lp-use-location",
+        }}
+        onAddNew={() =>
+          router.push({
+            pathname: "/add-loading-point",
+            params: { pickerReturn: "1" },
+          })
+        }
+      />
+
+      {/* Map picker for Loading Point — search / pan / current location */}
+      <LocationPickerModal
+        visible={showLoadingMap}
+        onClose={() => setShowLoadingMap(false)}
+        onConfirm={onLoadingMapSave}
+        title="Loading Point"
+        initial={
+          selectedLp && selectedLp.lat != null && selectedLp.lng != null
+            ? {
+                address: selectedLp.name,
+                lat: selectedLp.lat,
+                lng: selectedLp.lng,
+              }
+            : null
+        }
+      />
+      {/* Map picker for Site Location (delivery point) */}
+      <LocationPickerModal
+        visible={showDeliveryMap}
+        onClose={() => setShowDeliveryMap(false)}
+        onConfirm={onDeliveryMapSave}
+        title="Site Location"
+        initial={
+          deliveryLat != null && deliveryLng != null
+            ? {
+                address: deliveryAddress,
+                lat: deliveryLat,
+                lng: deliveryLng,
+              }
+            : null
+        }
+      />
+      {/* Driving-route preview (Direction button on the distance bar) */}
+      <RouteMapModal
+        visible={showRouteMap}
+        origin={
+          selectedLp
+            ? { lat: selectedLp.lat, lng: selectedLp.lng, label: selectedLp.name }
+            : null
+        }
+        destination={
+          deliveryLat != null && deliveryLng != null
+            ? { lat: deliveryLat, lng: deliveryLng, label: siteLandmark }
+            : null
+        }
+        onClose={() => setShowRouteMap(false)}
+      />
+    </View>
+  );
+}
+
+function defaultDate() {
+  const d = new Date();
+  const dd = String(d.getDate()).padStart(2, "0");
+  const mm = String(d.getMonth() + 1).padStart(2, "0");
+  return `${dd}-${mm}-${d.getFullYear()}`;
+}
+
+function parseDate(t: string): string | null {
+  const m = t.trim().match(/^(\d{1,2})-(\d{1,2})-(\d{4})$/);
+  if (!m) return null;
+  const day = parseInt(m[1], 10);
+  const mon = parseInt(m[2], 10) - 1;
+  const year = parseInt(m[3], 10);
+  const d = new Date(year, mon, day);
+  if (isNaN(d.getTime())) return null;
+  return d.toISOString();
+}
+
+function isoToDateText(iso: string): string {
+  const d = new Date(iso);
+  const dd = String(d.getDate()).padStart(2, "0");
+  const mm = String(d.getMonth() + 1).padStart(2, "0");
+  return `${dd}-${mm}-${d.getFullYear()}`;
+}
+
+const styles = StyleSheet.create({
+  allowanceBox: {
+    backgroundColor: colors.surfaceSecondary,
+    borderRadius: radius.md,
+    borderWidth: 1,
+    borderColor: colors.border,
+    padding: spacing.sm,
+    marginTop: spacing.xs,
+    marginBottom: spacing.md,
+  },
+  errorText: {
+    color: colors.error,
+    fontSize: 12,
+    fontWeight: "600",
+    marginTop: 6,
+    marginHorizontal: spacing.sm,
+  },
+  gpsRow: {
+    flexDirection: "row",
+    alignItems: "flex-end",
+    gap: 8,
+    marginBottom: spacing.sm,
+  },
+  dcRow: {
+    flexDirection: "row",
+    alignItems: "flex-start",
+    gap: 8,
+  },
+
+  dcCol: {
+    flex: 1,
+    minWidth: 0,
+  },
+  gpsCol: {
+    flex: 1,
+    minWidth: 0,
+  },
+  gstDcNote: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 6,
+    marginTop: -4,
+    marginBottom: spacing.md,
+    paddingHorizontal: spacing.md,
+    paddingVertical: spacing.sm,
+    borderRadius: radius.md,
+    backgroundColor: colors.brandTertiary,
+  },
+  gstDcNoteText: { flex: 1, fontSize: 12, fontWeight: "700", color: colors.brandPrimary },
+  siteBackLink: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 4,
+    alignSelf: "flex-end",
+    marginTop: 4,
+    marginRight: spacing.sm,
+    paddingVertical: 2,
+  },
+  siteBackLinkText: {
+    fontSize: 12,
+    fontWeight: "700",
+    color: colors.brand,
+  },
+  gpsLabel: {
+    fontSize: 12,
+    fontWeight: "700",
+    color: colors.onSurfaceSecondary,
+    marginBottom: 6,
+    letterSpacing: 0.2,
+  },
+  req: { color: colors.onSurface, fontWeight: "900" },
+  gpsPicker: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 6,
+    height: 44,
+    paddingHorizontal: spacing.sm + 2,
+    borderWidth: 1,
+    borderColor: colors.border,
+    borderRadius: radius.md,
+    backgroundColor: colors.surface,
+  },
+  gpsPickerText: {
+    flex: 1,
+    fontSize: 13,
+    fontWeight: "700",
+    color: colors.onSurface,
+    fontFamily: monoFont,
+  },
+  gpsPickerPlaceholder: {
+    color: colors.muted,
+    fontWeight: "500",
+    fontFamily: undefined as any,
+  },
+  swapBtn: {
+    width: 34,
+    height: 44,
+    borderRadius: radius.md,
+    backgroundColor: "#FEF3C7",
+    borderWidth: 1,
+    borderColor: "#FDE68A",
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  distanceBar: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 8,
+    paddingHorizontal: spacing.sm + 2,
+    paddingVertical: 10,
+    borderRadius: radius.md,
+    backgroundColor: colors.brandTertiary,
+    borderWidth: 1,
+    borderColor: colors.brandSecondary,
+    marginBottom: spacing.sm,
+  },
+  distanceIconWrap: {
+    width: 26,
+    height: 26,
+    borderRadius: 13,
+    backgroundColor: colors.surface,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  distanceLabel: {
+    flex: 1, // pushes the value + badge to the right edge of the bar
+    color: colors.brand,
+    fontSize: 12,
+    fontWeight: "800",
+    letterSpacing: 0.3,
+  },
+  // No flex here — the value must never wrap ("116.6 KM" stays one line
+  // and vertically centered with the label, icon and badge).
+  distanceValue: {
+    flexShrink: 0,
+    color: colors.brand,
+    fontSize: 15,
+    fontWeight: "900",
+    fontFamily: monoFont,
+  },
+  directionBtn: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 4,
+    backgroundColor: colors.brand,
+    paddingHorizontal: 10,
+    paddingVertical: 5,
+    borderRadius: radius.pill,
+  },
+  directionBtnText: {
+    color: "#FFFFFF",
+    fontSize: 11,
+    fontWeight: "900",
+    letterSpacing: 0.3,
+  },
+  pendingBadge: {
+    backgroundColor: colors.surface,
+    borderColor: colors.border,
+    borderWidth: 1,
+    paddingHorizontal: 8,
+    paddingVertical: 3,
+    borderRadius: radius.pill,
+  },
+  pendingBadgeText: {
+    color: colors.muted,
+    fontSize: 10,
+    fontWeight: "800",
+    letterSpacing: 0.2,
+  },
+
+  row: { flexDirection: "row" },
+  footer: {
+    padding: spacing.lg,
+    backgroundColor: colors.surface,
+    borderTopColor: colors.border,
+    borderTopWidth: 1,
+  },
+  loadingCta: {
+    marginTop: spacing.md,
+    backgroundColor: "#7C3AED",
+    paddingVertical: 8,
+    minHeight: 40,
+    borderRadius: 12,
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "center",
+    gap: 8,
+  },
+  loadingCtaText: {
+    color: "#FFFFFF",
+    fontWeight: "800",
+    fontSize: 15,
+    letterSpacing: 0.3,
+  },
+  groupCard: {
+    backgroundColor: colors.surface,
+    borderColor: colors.border,
+    borderWidth: 1,
+    borderRadius: radius.md,
+    padding: spacing.md,
+    marginBottom: spacing.lg,
+  },
+  groupBadge: {
+    alignSelf: "flex-start",
+    paddingHorizontal: spacing.md,
+    paddingVertical: 5,
+    borderRadius: radius.pill,
+    marginBottom: spacing.md,
+  },
+  groupBadgeText: {
+    color: "#fff",
+    fontSize: 10.5,
+    fontWeight: "800",
+    letterSpacing: 0.8,
+  },
+  totalPill: {
+    borderWidth: 1,
+    borderRadius: 12,
+    paddingHorizontal: spacing.lg,
+    paddingVertical: 12,
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+  },
+  totalPillLabel: { fontWeight: "800", fontSize: 13 },
+  profitPill: { marginTop: spacing.sm, gap: spacing.sm },
+  expHeader: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    marginBottom: spacing.sm,
+  },
+  expTitle: { fontSize: 12, fontWeight: "900", letterSpacing: 0.8, color: colors.onSurfaceSecondary },
+  expTotal: { fontSize: 13, fontWeight: "800", color: colors.error },
+  addExpBtn: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "center",
+    gap: 6,
+    minHeight: 44,
+    borderRadius: radius.md,
+    borderWidth: 1,
+    borderStyle: "dashed",
+    borderColor: colors.brandPrimary,
+    backgroundColor: colors.brandTertiary,
+  },
+  addExpText: { fontSize: 14, fontWeight: "800", color: colors.brandPrimary },
+  totalPillValue: {
+    fontFamily: monoFont,
+    fontWeight: "800",
+    fontSize: 18,
+  },
+  paymentSourceWrap: {
+    marginTop: spacing.md,
+    gap: 8,
+  },
+  saleBadgeRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 8,
+  },
+  saleInfoIcon: {
+    // Aligns the ⓘ vertically with the badge (which carries the
+    // marginBottom that separates the row from the fields below).
+    marginBottom: spacing.md,
+  },
+  infoBackdrop: {
+    flex: 1,
+    backgroundColor: "rgba(15, 23, 42, 0.45)",
+    alignItems: "center",
+    justifyContent: "center",
+    padding: spacing.xl,
+  },
+  infoCard: {
+    backgroundColor: colors.surface,
+    borderRadius: radius.lg,
+    padding: spacing.lg,
+    width: "100%",
+    maxWidth: 420,
+    gap: spacing.md,
+  },
+  infoHeader: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 8,
+  },
+  infoTitle: {
+    fontSize: 16,
+    fontWeight: "900",
+    color: colors.onSurface,
+  },
+  infoText: {
+    fontSize: 13,
+    fontWeight: "500",
+    color: colors.onSurfaceSecondary,
+    lineHeight: 19,
+  },
+  infoStrong: {
+    fontWeight: "800",
+    color: colors.onSurface,
+  },
+  infoCurrent: {
+    backgroundColor: colors.brandTertiary,
+    borderRadius: radius.md,
+    padding: spacing.sm,
+  },
+  infoCurrentText: {
+    fontSize: 12,
+    fontWeight: "800",
+    color: colors.onBrandTertiary,
+  },
+  paymentSourceLabel: {
+    fontSize: 11,
+    fontWeight: "900",
+    color: colors.muted,
+    letterSpacing: 0.5,
+    textTransform: "uppercase",
+  },
+  paymentSourceRow: {
+    flexDirection: "row",
+    gap: 8,
+  },
+  paymentSourceBtn: {
+    flex: 1,
+    paddingVertical: 12,
+    paddingHorizontal: 12,
+    borderRadius: 12,
+    borderWidth: 1,
+    borderColor: colors.border,
+    backgroundColor: colors.surface,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  paymentSourceBtnActive: {
+    borderColor: colors.brandPrimary,
+    backgroundColor: colors.brandTertiary,
+  },
+  paymentSourceText: {
+    fontSize: 13,
+    fontWeight: "800",
+    color: colors.muted,
+  },
+  paymentSourceTextActive: {
+    color: colors.brandPrimary,
+  },
+  paymentSourceHint: {
+    fontSize: 11,
+    fontWeight: "600",
+    color: colors.muted,
+    lineHeight: 15,
+  },
+  paymentSourceWarn: {
+    fontSize: 12,
+    fontWeight: "800",
+    color: colors.danger,
+    lineHeight: 17,
+    backgroundColor: "#FEE2E2",
+    padding: 8,
+    borderRadius: 8,
+  },
+  paymentHeaderRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+  },
+  advanceBalPill: {
+    fontSize: 11,
+    fontWeight: "900",
+    color: colors.brandPrimary,
+    backgroundColor: colors.brandTertiary,
+    paddingHorizontal: 10,
+    paddingVertical: 4,
+    borderRadius: 999,
+    overflow: "hidden",
+  },
+  advanceBalPillEmpty: {
+    color: colors.muted,
+    backgroundColor: colors.border,
+  },
+  saveSync: {
+    fontSize: 12,
+    fontWeight: "800",
+    marginTop: spacing.sm,
+    textAlign: "center",
+  },
+  saveSyncOk: { color: colors.success },
+  saveSyncPending: { color: "#B45309" },
+});

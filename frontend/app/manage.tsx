@@ -1,0 +1,490 @@
+import { appAlert } from "../src/ActionPopup";
+import { useFocusEffect, useRouter } from "expo-router";
+import { useCallback, useState } from "react";
+import {
+  Pressable,
+  ScrollView,
+  StyleSheet,
+  View,
+} from "react-native";
+import { AppText as Text } from "../src/AppText";
+import { useSafeAreaInsets } from "../src/safeArea";
+import { clearAllBillPhotos, getStorageUsage, signOut } from "../src/store";
+import { hasAccess, useAuth } from "../src/auth";
+import { ScreenHeader } from "../src/ScreenHeader";
+import { useToast } from "../src/Toast";
+import { colors, radius, spacing } from "../src/theme";
+
+export default function ManageScreen() {
+  const router = useRouter();
+  const insets = useSafeAreaInsets();
+  const { user: me, refresh: refreshAuth } = useAuth();
+  const toast = useToast();
+
+  // --- Storage health ---
+  const [storage, setStorage] = useState<{
+    usedBytes: number;
+    limitBytes: number;
+    top?: { key: string; bytes: number };
+  }>({ usedBytes: 0, limitBytes: 5 * 1024 * 1024 });
+
+  const loadStorage = useCallback(async () => {
+    try {
+      const u = await getStorageUsage();
+      setStorage({
+        usedBytes: u.usedBytes,
+        limitBytes: u.limitBytes,
+        top: u.byKey[0],
+      });
+    } catch {
+      /* noop */
+    }
+  }, []);
+
+  useFocusEffect(
+    useCallback(() => {
+      loadStorage();
+    }, [loadStorage]),
+  );
+
+  const pct = Math.min(
+    100,
+    Math.round((storage.usedBytes / storage.limitBytes) * 100),
+  );
+  const tone: "ok" | "warn" | "danger" =
+    pct < 60 ? "ok" : pct < 85 ? "warn" : "danger";
+  const barBg =
+    tone === "ok" ? "#DCFCE7" : tone === "warn" ? "#FEF3C7" : "#FEE2E2";
+  const barFill =
+    tone === "ok" ? colors.success : tone === "warn" ? "#B45309" : colors.error;
+  const chipBg =
+    tone === "ok"
+      ? colors.successBg
+      : tone === "warn"
+        ? "#FEF3C7"
+        : colors.errorBg;
+  const chipFg =
+    tone === "ok" ? colors.success : tone === "warn" ? "#B45309" : colors.error;
+
+  const onFreeSpace = () => {
+    appAlert(
+      "Free up space",
+      "This removes every saved bill photo across your trips. Trip amounts and details stay intact — only the attached photos are cleared. Continue?",
+      [
+        { text: "Cancel", style: "cancel" },
+        {
+          text: "Clear all bill photos",
+          style: "destructive",
+          onPress: async () => {
+            try {
+              const removed = await clearAllBillPhotos();
+              toast.success(
+                removed > 0
+                  ? `Removed ${removed} bill photo${removed === 1 ? "" : "s"}`
+                  : "No bill photos to remove",
+              );
+              await loadStorage();
+            } catch (e: any) {
+              toast.error(e?.message || "Couldn't clear photos");
+            }
+          },
+        },
+      ],
+    );
+  };
+
+  return (
+    <View style={{ flex: 1, backgroundColor: colors.surfaceSecondary }}>
+      <ScreenHeader title="Manage" subtitle="Everything in one place" />
+      <ScrollView
+        contentContainerStyle={{
+          paddingHorizontal: spacing.lg,
+          paddingTop: spacing.md,
+          paddingBottom: insets.bottom + spacing.xl,
+        }}
+      >
+        {/* Storage Health */}
+        <View style={styles.storageCard} testID="manage-storage-card">
+          <View style={styles.storageHeader}>
+            <View style={{ flex: 1 }}>
+              <Text style={styles.storageLabel}>Device Storage</Text>
+              <Text style={styles.storageSub}>
+                {formatBytes(storage.usedBytes)} of {formatBytes(storage.limitBytes)} used
+                {storage.top && storage.top.bytes > 0
+                  ? `  Largest: ${prettyKey(storage.top.key)}`
+                  : ""}
+              </Text>
+            </View>
+            <View style={[styles.chip, { backgroundColor: chipBg }]}>
+              <Text style={[styles.chipText, { color: chipFg }]}>{pct}%</Text>
+            </View>
+          </View>
+          <View style={[styles.bar, { backgroundColor: barBg }]}>
+            <View
+              style={[
+                styles.barFill,
+                { width: `${pct}%`, backgroundColor: barFill },
+              ]}
+            />
+          </View>
+          {pct >= 60 ? (
+            <Pressable
+              testID="manage-free-space"
+              onPress={onFreeSpace}
+              style={({ pressed }) => [
+                styles.freeBtn,
+                pressed && { opacity: 0.85 },
+              ]}
+            >
+              <Text style={styles.freeBtnText}>Free up space</Text>
+            </Pressable>
+          ) : null}
+        </View>
+
+        <Row
+          icon="👤"
+          label="My Profile"
+          hint="Update your name, phone & PIN"
+          testID="manage-profile"
+          onPress={() => router.push("/profile")}
+        />
+        {hasAccess(me, "canAccessMaterials") ? (
+          <Row
+            icon="▤"
+            label="Materials"
+            hint="Add/manage material types"
+            testID="manage-materials"
+            onPress={() => router.push("/add-material")}
+          />
+        ) : null}
+        {hasAccess(me, "canAccessVehicles") ? (
+          <Row
+            icon="⛟"
+            label="Vehicles"
+            hint="Add/manage vehicle numbers"
+            testID="manage-vehicles"
+            onPress={() => router.push("/add-vehicle")}
+          />
+        ) : null}
+        {hasAccess(me, "canAccessVehicles") && hasAccess(me, "canViewDashboardAnalytics") ? (
+          <Row
+            icon="📊"
+            label="Vehicle ROI"
+            hint="Per-truck profit, cost & idle days"
+            testID="manage-vehicle-roi"
+            onPress={() => router.push("/vehicle-roi")}
+          />
+        ) : null}
+        {hasAccess(me, "canAccessVehicles") ? (
+          <Row
+            icon="📍"
+            label="Loading Points"
+            hint="Save quarries/plants with GPS pin"
+            testID="manage-loading-points"
+            onPress={() => router.push("/add-loading-point")}
+          />
+        ) : null}
+        {hasAccess(me, "canAccessDrivers") ? (
+          <Row
+            icon="🚚"
+            label="Drivers"
+            hint="Add/manage driver names"
+            testID="manage-drivers"
+            onPress={() => router.push("/add-driver")}
+          />
+        ) : null}
+        {hasAccess(me, "canAccessDrivers") && hasAccess(me, "canViewDashboardAnalytics") ? (
+          <Row
+            icon="📈"
+            label="Driver Performance"
+            hint="See trips, revenue & profit per driver"
+            testID="manage-driver-performance"
+            onPress={() => router.push("/driver-performance")}
+          />
+        ) : null}
+        {hasAccess(me, "canAccessDrivers") ? (
+          <Row
+            icon="🗓"
+            label="Attendance"
+            hint="Mark daily driver attendance"
+            testID="manage-attendance"
+            onPress={() => router.push("/attendance")}
+          />
+        ) : null}
+        {hasAccess(me, "canAccessDrivers") ? (
+          <Row
+            icon="🪙"
+            label="Driver Daily Bhatta"
+            hint="Driver-wise daily bhatta  pending & paid"
+            testID="manage-driver-allowances"
+            onPress={() => router.push("/driver-allowances")}
+          />
+        ) : null}
+        {hasAccess(me, "canAccessExpenses") ? (
+          <Row
+            icon="💸"
+            label="Expenses"
+            hint="Track daily overheads"
+            testID="manage-expenses"
+            onPress={() => router.push("/add-expense")}
+          />
+        ) : null}
+        {/* Quotation and Invoice are two SEPARATE features — never merge
+            them (client request, Oct 2026). Each gets its own Manage row
+            pointing at its own dedicated page. The old combined
+            "Quotes & Invoices" row (/quotes-history) is gone from here. */}
+        {hasAccess(me, "canAccessQuotesInvoices") ? (
+          <Row
+            icon="📄"
+            label="Quotation"
+            hint="Quotes — history, re-open, edit, delete"
+            testID="manage-quotes"
+            onPress={() => router.push("/quotes")}
+          />
+        ) : null}
+        {hasAccess(me, "canAccessQuotesInvoices") ? (
+          <Row
+            icon="📑"
+            label="Invoice"
+            hint="Invoices — history, re-open, edit, delete"
+            testID="manage-invoices"
+            onPress={() => router.push("/invoices")}
+          />
+        ) : null}
+        {hasAccess(me, "canAccessReports") ? (
+          <Row
+            icon="🧮"
+            label="GST Statement"
+            hint="Monthly GSTR-1 sales statement & PDF"
+            testID="manage-gst-statement"
+            onPress={() => router.push("/gst-statement")}
+          />
+        ) : null}
+        {hasAccess(me, "canAccessReports") ? (
+          <Row
+            icon="🧾"
+            label="Purchase Bills"
+            hint="Track GSTR-2B & return filing status"
+            testID="manage-purchase-bills"
+            onPress={() => router.push("/purchase-bills")}
+          />
+        ) : null}
+        {/* Customer Reports — moved here from the Home quick-actions
+            grid (client request, Oct 2026). Same /customer-report
+            target, same visibility (no gate, exactly as before). */}
+        <Row
+          icon="📊"
+          label="Reports"
+          hint="Customer statement & report"
+          testID="manage-reports"
+          onPress={() => router.push("/customer-report")}
+        />
+        {/* Monthly Expense Report — per-driver bhatta + expense roll-up
+            for a chosen month, shareable as PDF (client request, Oct
+            2026). */}
+        <Row
+          icon="📈"
+          label="Monthly Expense Report"
+          hint="Bhatta + driver expenses, month-wise"
+          testID="manage-monthly-expense"
+          onPress={() => router.push("/monthly-expense-report")}
+        />
+        <Row
+          icon="☁︎"
+          label="Data Backup"
+          hint="Export all data to a JSON file"
+          testID="manage-backup"
+          onPress={() => router.push("/backup")}
+        />
+        {me?.role === "super_admin" ||
+        (me?.role === "admin" && hasAccess(me, "canManageSupervisors")) ? (
+          <Row
+            icon="👥"
+            label="Users"
+            hint={
+              me?.role === "super_admin"
+                ? "Add Admins & Supervisors"
+                : "Manage your Supervisors"
+            }
+            testID="manage-users"
+            onPress={() => router.push("/users")}
+          />
+        ) : null}
+        {/* Supervisor Advances row removed from Manage per user request
+            (Oct 2026) — the Home page entry points stay untouched. */}
+        {me?.role !== "supervisor" && hasAccess(me, "canEditBranding") ? (
+          <Row
+            icon="🏢"
+            label="Business Settings"
+            hint="Name  Logo  GST  Bank details"
+            testID="manage-business"
+            onPress={() => router.push("/business-settings")}
+          />
+        ) : null}
+        <Row
+          icon="⎋"
+          label={me ? `Sign out (${me.name})` : "Sign out"}
+          hint="Switch to another account"
+          testID="manage-signout"
+          danger
+          onPress={async () => {
+            await signOut();
+            await refreshAuth();
+            router.replace("/login");
+          }}
+        />
+      </ScrollView>
+    </View>
+  );
+}
+
+function Row({
+  icon,
+  label,
+  hint,
+  testID,
+  onPress,
+  danger,
+}: {
+  icon: string;
+  label: string;
+  hint: string;
+  testID?: string;
+  onPress: () => void;
+  danger?: boolean;
+}) {
+  return (
+    <Pressable
+      testID={testID}
+      onPress={onPress}
+      style={({ pressed }) => [styles.row, pressed && { opacity: 0.85 }]}
+    >
+      <View
+        style={[
+          styles.icon,
+          {
+            backgroundColor: danger ? "#FEE2E2" : colors.brandSecondary,
+          },
+        ]}
+      >
+        <Text
+          style={[
+            styles.iconText,
+            { color: danger ? colors.error : colors.onBrandSecondary },
+          ]}
+        >
+          {icon}
+        </Text>
+      </View>
+      <View style={{ flex: 1 }}>
+        <Text
+          style={[
+            styles.label,
+            danger && { color: colors.error },
+          ]}
+        >
+          {label}
+        </Text>
+        <Text style={styles.hint}>{hint}</Text>
+      </View>
+      <Text style={styles.chev}>›</Text>
+    </Pressable>
+  );
+}
+
+// Format bytes as "X.X MB" / "X KB" for the storage chip.
+function formatBytes(n: number): string {
+  if (n < 1024) return `${n} B`;
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
+  return `${(n / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+// Turn "gsm:trips" → "Trips" for a friendlier hint label.
+function prettyKey(k: string): string {
+  const cleaned = k.replace(/^gsm:/, "").replace(/_/g, " ");
+  return cleaned.charAt(0).toUpperCase() + cleaned.slice(1);
+}
+
+const styles = StyleSheet.create({
+  storageCard: {
+    backgroundColor: colors.surface,
+    borderColor: colors.border,
+    borderWidth: 1,
+    borderRadius: radius.md,
+    padding: spacing.md,
+    marginBottom: spacing.md,
+  },
+  storageHeader: {
+    flexDirection: "row",
+    alignItems: "center",
+    marginBottom: 10,
+  },
+  storageLabel: {
+    fontSize: 14,
+    fontWeight: "800",
+    color: colors.onSurface,
+  },
+  storageSub: {
+    fontSize: 11.5,
+    color: colors.muted,
+    marginTop: 2,
+  },
+  chip: {
+    paddingHorizontal: 10,
+    paddingVertical: 5,
+    borderRadius: radius.pill,
+    marginLeft: 8,
+  },
+  chipText: {
+    fontSize: 12,
+    fontWeight: "900",
+    letterSpacing: 0.4,
+  },
+  bar: {
+    height: 8,
+    borderRadius: 4,
+    overflow: "hidden",
+  },
+  barFill: {
+    height: "100%",
+    borderRadius: 4,
+  },
+  freeBtn: {
+    marginTop: spacing.sm + 2,
+    alignSelf: "flex-start",
+    paddingHorizontal: spacing.md,
+    paddingVertical: 7,
+    borderRadius: radius.md,
+    backgroundColor: colors.brandTertiary,
+    borderWidth: 1,
+    borderColor: colors.brandSecondary,
+  },
+  freeBtnText: {
+    color: colors.brand,
+    fontWeight: "800",
+    fontSize: 12,
+    letterSpacing: 0.3,
+  },
+  row: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: spacing.md,
+    padding: spacing.md,
+    backgroundColor: colors.surface,
+    borderRadius: radius.md,
+    borderWidth: 1,
+    borderColor: colors.border,
+    marginBottom: spacing.sm,
+  },
+  icon: {
+    width: 40,
+    height: 40,
+    borderRadius: 20,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  iconText: { fontSize: 18, fontWeight: "800" },
+  label: { fontSize: 15, fontWeight: "800", color: colors.onSurface },
+  hint: { fontSize: 12, color: colors.muted, marginTop: 2, fontWeight: "600" },
+  chev: { color: colors.muted, fontSize: 24, marginLeft: 8, lineHeight: 24 },
+});

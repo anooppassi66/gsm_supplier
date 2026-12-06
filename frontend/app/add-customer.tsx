@@ -1,0 +1,646 @@
+import { useLoadingPopup } from "../src/globalLoading";
+import { KeyboardAvoidingView, KeyboardAwareScrollView } from "react-native-keyboard-controller";
+import { appAlert } from "../src/ActionPopup";
+import { useLocalSearchParams, useRouter } from "expo-router";
+import { useEffect, useState } from "react";
+import {
+  Platform,
+  Pressable,
+  StyleSheet,
+  View,
+} from "react-native";
+import { AppText as Text } from "../src/AppText";
+import { useSafeAreaInsets } from "../src/safeArea";
+import {
+  addCustomer,
+  getCustomer,
+  listAdmins,
+  updateCustomer,
+} from "../src/store";
+import { setLastAdded } from "../src/pickerHints";
+import { ScreenHeader } from "../src/ScreenHeader";
+import { colors, spacing } from "../src/theme";
+import { Button, Field, SelectRow } from "../src/ui";
+import { PickerModal } from "../src/Picker";
+import { useToast } from "../src/Toast";
+import { useFormDraft } from "../src/useFormDraft";
+import { useAuth } from "../src/auth";
+import type { User } from "../src/types";
+import {
+  openAppSettings,
+  PermissionSettingsError,
+  pickPhoneContact,
+} from "../src/pickPhoneContact";
+import Ionicons from "@react-native-vector-icons/ionicons";
+import { apiGstLookup, type GstLookup } from "../src/api";
+import { isValidGstin } from "../src/gstin";
+
+type Errors = Partial<Record<"name" | "phone", string>>;
+
+export default function AddCustomerScreen() {
+  const router = useRouter();
+  const insets = useSafeAreaInsets();
+  const toast = useToast();
+  const params = useLocalSearchParams<{ editId?: string; type?: string; pickerReturn?: string }>();
+  const editing = !!params.editId;
+
+  const [name, setName] = useState("");
+  const [phone, setPhone] = useState("");
+  const [address, setAddress] = useState("");
+  const [gstin, setGstin] = useState("");
+  const [ledgerName, setLedgerName] = useState("");
+  const [ledgerEditing, setLedgerEditing] = useState(false);
+  const [opening, setOpening] = useState("");
+  const [advance, setAdvance] = useState("");
+  // Customer Type — GST / Non-GST. Trips inherit this as their Bill Type.
+  // `?type=gst` (from Create Invoice → Add New) pre-selects GST.
+  const [customerType, setCustomerType] = useState<"gst" | "non_gst">(
+    params.type === "gst" ? "gst" : "non_gst",
+  );
+  const [errors, setErrors] = useState<Errors>({});
+  const [saving, setSaving] = useState(false);
+  useLoadingPopup(saving, "Saving...");
+  const [gstBusy, setGstBusy] = useState(false);
+  useLoadingPopup(gstBusy, "Fetching GST details...");
+  const [gstError, setGstError] = useState("");
+  const [gstInfo, setGstInfo] = useState<GstLookup | null>(null);
+  const gstActive = (gstInfo?.status || "").toLowerCase() === "active";
+
+  const onFetchGst = async () => {
+    const g = gstin.trim().toUpperCase();
+    setGstInfo(null);
+    if (!isValidGstin(g)) {
+      setGstError("Invalid GSTIN. Please check the 15-character number.");
+      return;
+    }
+    setGstError("");
+    setGstBusy(true);
+    try {
+      const r = await apiGstLookup(g);
+      setGstInfo(r);
+      // Fetch never touches the Display Name (only fills it when empty);
+      // the GST Legal Name goes into the separate Business / Ledger Name.
+      const legal = (r.legalName || r.tradeName || "").trim();
+      if (legal) {
+        setLedgerName(legal);
+        setLedgerEditing(false);
+      }
+      const nm = (r.tradeName || r.legalName || "").trim();
+      if (nm && !name.trim()) {
+        setName(nm);
+        setErrors((p) => ({ ...p, name: undefined }));
+      }
+      if (r.address) setAddress(r.address);
+      if (r.status && r.status.toLowerCase() !== "active") {
+        toast.show(`This GSTIN is ${r.status}. Please check before saving.`, "error");
+      } else {
+        toast.success("GST details filled. Please review.");
+      }
+    } catch (e: any) {
+      const msg = String(e?.message || "");
+      if (/invalid gstin|no business found/i.test(msg)) setGstError(msg);
+      else
+        toast.show(
+          /network|fetch|failed to fetch/i.test(msg) || !msg
+            ? "No internet. Enter customer details manually."
+            : msg,
+          "error",
+        );
+    } finally {
+      setGstBusy(false);
+    }
+  };
+  // Preserve the in-progress customer across App Lock / process death
+  // (client request, Oct 2026). Create mode only.
+  const customerDraft = useFormDraft(
+    "add-customer",
+    { name, phone, address, gstin, ledgerName, opening, advance, customerType },
+    (d) => {
+      if (d.name !== undefined) setName(String(d.name));
+      if (d.ledgerName !== undefined) setLedgerName(String(d.ledgerName));
+      if (d.phone !== undefined) setPhone(String(d.phone));
+      if (d.address !== undefined) setAddress(String(d.address));
+      if (d.gstin !== undefined) setGstin(String(d.gstin));
+      if (d.opening !== undefined) setOpening(String(d.opening));
+      if (d.advance !== undefined) setAdvance(String(d.advance));
+      if (d.customerType !== undefined)
+        setCustomerType(d.customerType as "gst" | "non_gst");
+    },
+    { enabled: !editing },
+  );
+  const { user: me } = useAuth();
+  const isSuperAdmin = me?.role === "super_admin";
+  const [admins, setAdmins] = useState<User[]>([]);
+  const [ownerAdminId, setOwnerAdminId] = useState<string | null>(null);
+  const [creditDays, setCreditDays] = useState("");
+  const [showOwnerPicker, setShowOwnerPicker] = useState(false);
+
+  useEffect(() => {
+    if (!isSuperAdmin) return;
+    (async () => {
+      setAdmins(await listAdmins());
+    })();
+  }, [isSuperAdmin]);
+
+  useEffect(() => {
+    if (!params.editId) return;
+    (async () => {
+      const c = await getCustomer(params.editId!);
+      if (!c) return;
+      setName(c.name);
+      setPhone(c.phone || "");
+      setAddress(c.address || "");
+      setGstin(c.gstin || "");
+      setLedgerName(c.ledgerName || "");
+      setOpening(c.openingBalance != null ? String(c.openingBalance) : "");
+      setAdvance(c.advancePayment != null ? String(c.advancePayment) : "");
+      setCreditDays(c.creditDays != null ? String(c.creditDays) : "");
+      setCustomerType(c.customerType === "gst" ? "gst" : "non_gst");
+      setOwnerAdminId(c.adminId || null);
+    })();
+  }, [params.editId]);
+
+  const onPickContact = async () => {
+    try {
+      const c = await pickPhoneContact();
+      setPhone(c.phone);
+      // Auto-fill the customer name only when the user hasn't typed
+      // anything yet — never overwrite what they've already entered.
+      if (!name.trim() && c.name) setName(c.name);
+      if (errors.phone) setErrors((p) => ({ ...p, phone: undefined }));
+      toast.success(`Imported ${c.name || "contact"}`);
+    } catch (err: any) {
+      if (err instanceof PermissionSettingsError) {
+        appAlert(
+          "Contacts blocked",
+          err.message,
+          [
+            { text: "Not now", style: "cancel" },
+            { text: "Open Settings", onPress: () => openAppSettings() },
+          ],
+          { cancelable: true },
+        );
+        return;
+      }
+      toast.show(err?.message || "Couldn't pick a contact.", "info");
+    }
+  };
+
+  const onSave = async () => {
+    const e: Errors = {};
+    if (!name.trim()) e.name = "Customer name is required";
+    if (phone && !/^\d{10}$/.test(phone))
+      e.phone = "Phone must be exactly 10 digits";
+    setErrors(e);
+    if (Object.keys(e).length > 0) return;
+    // Opened from Create Invoice → Add New: a GST invoice needs a GSTIN.
+    if (params.type === "gst" && customerType === "gst" && !gstin.trim()) {
+      setGstError("GSTIN is required to bill this customer on a GST invoice.");
+      return;
+    }
+    setSaving(true);
+    try {
+      const openingBalance = opening ? parseFloat(opening) : undefined;
+      const advancePayment = advance ? parseFloat(advance) : undefined;
+      const payload = {
+        name,
+        phone,
+        address,
+        // When editing, a cleared value must reach the server ("" / 0),
+        // otherwise the old GSTIN / balances stay saved.
+        gstin: gstin.trim().toUpperCase() || (editing ? "" : undefined),
+        ledgerName:
+          (customerType === "gst" ? ledgerName.trim() : "") || (editing ? "" : undefined),
+        customerType,
+        openingBalance:
+          openingBalance != null && !isNaN(openingBalance) && openingBalance !== 0
+            ? openingBalance
+            : editing ? 0 : undefined,
+        advancePayment:
+          advancePayment != null && !isNaN(advancePayment) && advancePayment !== 0
+            ? advancePayment
+            : editing ? 0 : undefined,
+        creditDays: /^\d+$/.test(creditDays.trim()) ? parseInt(creditDays.trim(), 10) : null,
+      };
+      if (editing && params.editId) {
+        await updateCustomer(params.editId, {
+          ...payload,
+          // Only super admin may reassign a customer to a different tenant.
+          ...(isSuperAdmin ? { adminId: ownerAdminId || undefined } : {}),
+        });
+        toast.success("Customer updated successfully");
+      } else {
+        // Super admin may explicitly choose the owner Admin. Otherwise the
+        // caller's current tenant scope is used automatically.
+        const created = await addCustomer(
+          isSuperAdmin && ownerAdminId
+            ? { ...payload, adminIdOverride: ownerAdminId }
+            : payload,
+        );
+        // Auto-select only when opened from a form's picker "+ Add New".
+        if (params.pickerReturn === "1") setLastAdded("customer", created.id);
+        toast.success("Customer added successfully");
+      }
+      customerDraft.clear();
+      if (router.canGoBack()) router.back();
+      else router.replace("/customers");
+    } catch (err: any) {
+      toast.show(err?.message || "Couldn't save customer. Please try again.", "error");
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  return (
+    <View style={{ flex: 1, backgroundColor: colors.surface }}>
+      <ScreenHeader
+        title={editing ? "Edit Customer" : "New Customer"}
+        subtitle={editing ? "Update customer details" : "Add a new client"}
+      />
+      <KeyboardAvoidingView
+        style={{ flex: 1 }}
+        behavior={Platform.OS === "ios" ? "padding" : "height"}
+      >
+        <KeyboardAwareScrollView
+          bottomOffset={120}
+          contentContainerStyle={{ padding: spacing.lg, paddingBottom: 120 }}
+          keyboardShouldPersistTaps="handled"
+        >
+          {isSuperAdmin ? (
+            <SelectRow
+              testID="add-customer-owner"
+              label="Owner Admin"
+              icon="business-outline"
+              placeholder="All Tenants (unassigned)"
+              value={
+                ownerAdminId
+                  ? admins.find((a) => a.id === ownerAdminId)?.name ||
+                    "Unknown admin"
+                  : ""
+              }
+              onPress={() => setShowOwnerPicker(true)}
+            />
+          ) : null}
+          <Field
+            testID="add-customer-name"
+            label={customerType === "gst" ? "Customer Display Name" : "Customer Name"}
+            icon="person-outline"
+            placeholder="Customer name"
+            value={name}
+            onChangeText={(t) => {
+              setName(t);
+              if (errors.name) setErrors((p) => ({ ...p, name: undefined }));
+            }}
+            autoFocus={!editing}
+            error={errors.name}
+          />
+          {customerType === "gst" ? (
+            <Text style={styles.nameHint}>Shown in Customers list, Trips & Invoices.</Text>
+          ) : null}
+          <Field
+            testID="add-customer-phone"
+            label="Phone Number"
+            icon="call-outline"
+            placeholder="Mobile number"
+            value={phone}
+            onChangeText={(t) => {
+              setPhone(t.replace(/\D/g, "").slice(0, 10));
+              if (errors.phone) setErrors((p) => ({ ...p, phone: undefined }));
+            }}
+            keyboardType="phone-pad"
+            maxLength={10}
+            mono
+            error={errors.phone}
+            right={
+              <Pressable
+                testID="add-customer-pick-contact"
+                onPress={onPickContact}
+                style={({ pressed }) => [
+                  styles.contactBtn,
+                  pressed && { opacity: 0.85 },
+                ]}
+                accessibilityRole="button"
+                accessibilityLabel="Pick from Contacts"
+                hitSlop={8}
+              >
+                <Ionicons name="person-circle" size={22} color="#FFFFFF" />
+              </Pressable>
+            }
+          />
+          <Field
+            testID="add-customer-address"
+            label="Address (optional)"
+            icon="location-outline"
+            placeholder="Address"
+            value={address}
+            onChangeText={setAddress}
+            multiline
+            numberOfLines={1}
+            style={{ textAlignVertical: "center", maxHeight: 96 }}
+          />
+          <View style={styles.typeWrap} testID="customer-type">
+            <Text style={styles.typeLabel}>Customer Type</Text>
+            <View style={styles.typeRow}>
+              <Pressable
+                testID="customer-type-non-gst"
+                onPress={() => {
+                  setCustomerType("non_gst");
+                  // GSTIN is only meaningful for GST customers — clear any
+                  // in-flight value so it isn't saved while hidden.
+                  setGstin("");
+                  setLedgerName("");
+                  setGstError("");
+                  setGstInfo(null);
+                }}
+                style={[
+                  styles.typeBtn,
+                  customerType === "non_gst" && styles.typeBtnActive,
+                ]}
+              >
+                <Text
+                  style={[
+                    styles.typeText,
+                    customerType === "non_gst" && styles.typeTextActive,
+                  ]}
+                >
+                  Non-GST
+                </Text>
+              </Pressable>
+              <Pressable
+                testID="customer-type-gst"
+                onPress={() => setCustomerType("gst")}
+                style={[
+                  styles.typeBtn,
+                  customerType === "gst" && styles.typeBtnActive,
+                ]}
+              >
+                <Text
+                  style={[
+                    styles.typeText,
+                    customerType === "gst" && styles.typeTextActive,
+                  ]}
+                >
+                  GST
+                </Text>
+              </Pressable>
+            </View>
+            <Text style={styles.typeHint}>
+              {customerType === "gst"
+                ? "Trips & invoices for this customer will be treated as GST."
+                : "Trips for this customer will be treated as Non-GST."}
+            </Text>
+          </View>
+          {customerType === "gst" ? (
+            <View>
+              <Field
+                testID="add-customer-gstin"
+                label="GSTIN (optional)"
+                icon="document-text-outline"
+                placeholder="GSTIN"
+                value={gstin}
+                onChangeText={(t) => {
+                  setGstin(t.toUpperCase().replace(/\s/g, ""));
+                  setGstInfo(null);
+                  setGstError("");
+                }}
+                autoCapitalize="characters"
+                maxLength={15}
+                mono
+                error={gstError || undefined}
+                right={
+                  <Pressable
+                    testID="add-customer-gst-fetch"
+                    onPress={onFetchGst}
+                    disabled={gstBusy}
+                    style={({ pressed }) => [styles.fetchBtn, pressed && { opacity: 0.85 }]}
+                    accessibilityRole="button"
+                    accessibilityLabel="Fetch GST details"
+                    hitSlop={8}
+                  >
+                    <Text style={styles.fetchText}>Fetch</Text>
+                  </Pressable>
+                }
+              />
+              {gstInfo || ledgerName ? (
+                <View style={styles.gstCard} testID="add-customer-gst-info">
+                  {gstInfo ? (
+                    <View style={styles.gstHead}>
+                      <Ionicons
+                        name={gstActive ? "checkmark-circle" : "alert-circle"}
+                        size={16}
+                        color={gstActive ? colors.success : colors.error}
+                      />
+                      <Text style={[styles.gstHeadText, { color: gstActive ? colors.success : colors.error }]}>
+                        Verified from GST{gstInfo.status ? ` · ${gstInfo.status}` : ""}
+                      </Text>
+                    </View>
+                  ) : null}
+                  <Text style={styles.gstLabel}>Business / Ledger Name</Text>
+                  {ledgerEditing ? (
+                    <Field
+                      testID="add-customer-ledger-name"
+                      label=""
+                      placeholder="Business / Ledger name"
+                      value={ledgerName}
+                      onChangeText={setLedgerName}
+                      autoFocus
+                      onBlur={() => setLedgerEditing(false)}
+                    />
+                  ) : (
+                    <View style={styles.ledgerRow}>
+                      <Text style={styles.ledgerVal} testID="add-customer-ledger-value">
+                        {ledgerName || "—"}
+                      </Text>
+                      <Pressable
+                        testID="add-customer-ledger-edit"
+                        onPress={() => setLedgerEditing(true)}
+                        style={styles.editChip}
+                        hitSlop={8}
+                        accessibilityLabel="Edit ledger name"
+                      >
+                        <Ionicons name="create-outline" size={14} color={colors.brandPrimary} />
+                        <Text style={styles.editText}>Edit</Text>
+                      </Pressable>
+                    </View>
+                  )}
+                  <Text style={styles.gstSub}>
+                    {gstInfo?.tradeName && gstInfo.tradeName !== gstInfo.legalName
+                      ? `Trade Name: ${gstInfo.tradeName} · `
+                      : ""}
+                    Printed as Bill To on GST invoices. Display Name is not changed.
+                  </Text>
+                </View>
+              ) : null}
+            </View>
+          ) : null}
+          <Field
+            testID="add-customer-opening"
+            label="Opening Balance (optional)"
+            icon="cash-outline"
+            placeholder="Opening balance"
+            value={opening}
+            onChangeText={setOpening}
+            keyboardType="decimal-pad"
+            mono
+          />
+          <Field
+            testID="add-customer-advance"
+            label="Advance Payment (optional)"
+            icon="wallet-outline"
+            placeholder="Advance payment"
+            value={advance}
+            onChangeText={setAdvance}
+            keyboardType="decimal-pad"
+            mono
+          />
+          <Field
+            testID="add-customer-credit-days"
+            label="Credit Days (optional)"
+            icon="calendar-outline"
+            placeholder="Credit days"
+            value={creditDays}
+            onChangeText={(v) => setCreditDays(v.replace(/[^0-9]/g, "").slice(0, 3))}
+            keyboardType="number-pad"
+            mono
+          />
+        </KeyboardAwareScrollView>
+        <View style={[styles.footer, { paddingBottom: insets.bottom + spacing.sm }]}>
+          <Button
+            testID="add-customer-save"
+            label={editing ? "Update Customer" : "Save Customer"}
+            onPress={onSave}
+            disabled={saving}
+            fullWidth
+          />
+        </View>
+      </KeyboardAvoidingView>
+      {isSuperAdmin ? (
+        <PickerModal
+          visible={showOwnerPicker}
+          onClose={() => setShowOwnerPicker(false)}
+          title="Assign to Admin"
+          emptyText="No Admin users yet. Create one from Manage → Users."
+          options={[
+            { id: "__none__", label: "All Tenants (unassigned)" },
+            ...admins.map((a) => ({ id: a.id, label: a.name, hint: a.phone })),
+          ]}
+          onSelect={(id) => setOwnerAdminId(id === "__none__" ? null : id)}
+        />
+      ) : null}
+    </View>
+  );
+}
+
+const styles = StyleSheet.create({
+  typeWrap: {
+    marginBottom: spacing.md,
+    gap: 8,
+  },
+  // Matches the registration-style Field label (13 / 800 / onSurface).
+  typeLabel: {
+    fontSize: 13,
+    fontWeight: "800",
+    color: colors.onSurface,
+  },
+  typeRow: {
+    flexDirection: "row",
+    gap: 8,
+  },
+  typeBtn: {
+    flex: 1,
+    minHeight: 40,
+    paddingHorizontal: 12,
+    borderRadius: 14,
+    borderWidth: 1,
+    borderColor: colors.border,
+    backgroundColor: colors.surface,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  typeBtnActive: {
+    borderColor: colors.brandPrimary,
+    backgroundColor: colors.brandTertiary,
+  },
+  typeText: {
+    fontSize: 15,
+    fontWeight: "700",
+    color: colors.muted,
+  },
+  typeTextActive: {
+    color: colors.brandPrimary,
+  },
+  typeHint: {
+    fontSize: 11,
+    fontWeight: "600",
+    color: colors.muted,
+    lineHeight: 15,
+  },
+  footer: {
+    padding: spacing.lg,
+    backgroundColor: colors.surface,
+    borderTopColor: colors.border,
+    borderTopWidth: 1,
+  },
+  phoneRow: {
+    // (legacy) previously used to sit the Contacts button beside
+    // the input; the button now lives INSIDE the field via the
+    // Field's `right` slot, so this row style is unused. Kept as a
+    // no-op to avoid re-plumbing the JSX.
+    flexDirection: "row",
+    alignItems: "flex-end",
+    gap: spacing.sm,
+  },
+  contactBtn: {
+    // Icon-only circular button that sits inside the phone Field's
+    // right slot. Matching the eye-toggle style used elsewhere.
+    alignItems: "center",
+    justifyContent: "center",
+    width: 34,
+    height: 34,
+    borderRadius: 17,
+    backgroundColor: colors.brandPrimary,
+    marginLeft: spacing.xs,
+  },
+  fetchBtn: {
+    minWidth: 64,
+    height: 36,
+    paddingHorizontal: 12,
+    borderRadius: 18,
+    alignItems: "center",
+    justifyContent: "center",
+    backgroundColor: colors.brandPrimary,
+    marginLeft: spacing.xs,
+  },
+  fetchText: { color: "#FFFFFF", fontSize: 13, fontWeight: "800" },
+  gstCard: {
+    borderWidth: 1,
+    borderColor: colors.border,
+    borderRadius: 14,
+    padding: spacing.md,
+    backgroundColor: colors.surfaceSecondary,
+    gap: 4,
+    marginTop: -4,
+    marginBottom: spacing.md,
+  },
+  gstHead: { flexDirection: "row", alignItems: "center", gap: 6, marginBottom: 4 },
+  gstHeadText: { fontSize: 12, fontWeight: "800" },
+  gstLabel: { fontSize: 11, fontWeight: "700", color: colors.muted },
+  ledgerRow: { flexDirection: "row", alignItems: "center", gap: 8 },
+  ledgerVal: { flex: 1, fontSize: 14, fontWeight: "800", color: colors.onSurface },
+  editChip: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 4,
+    paddingHorizontal: 12,
+    minHeight: 36,
+    borderRadius: 18,
+    backgroundColor: colors.brandTertiary,
+  },
+  editText: { fontSize: 12, fontWeight: "800", color: colors.brandPrimary },
+  gstSub: { fontSize: 11, color: colors.muted, fontWeight: "600", marginTop: 2, lineHeight: 15 },
+  nameHint: { fontSize: 11, color: colors.muted, fontWeight: "600", marginTop: -8, marginBottom: spacing.md },
+  contactBtnText: {
+    // No longer rendered — kept so any old imports don't break.
+    display: "none",
+  },
+});

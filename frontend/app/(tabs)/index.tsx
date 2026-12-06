@@ -1,0 +1,2304 @@
+import { useFocusEffect, useRouter } from "expo-router";
+import AsyncStorage from "@react-native-async-storage/async-storage";
+import { useCallback, useEffect, useRef, useState } from "react";
+import {
+  Animated,
+  Image,
+  PanResponder,
+  Platform,
+  Pressable,
+  RefreshControl,
+  ScrollView,
+  StyleSheet,
+  useWindowDimensions,
+  View,
+} from "react-native";
+import { Modal } from "../../src/AppModal";
+import { AppText as Text } from "../../src/AppText";
+import { useSafeAreaInsets } from "../../src/safeArea";
+import { LinearGradient } from "expo-linear-gradient";
+import Ionicons from "@react-native-vector-icons/ionicons";
+import MaterialCommunityIcons from "@react-native-vector-icons/material-design-icons";
+import {
+  formatCurrency,
+  formatDate,
+  getActiveTenantId,
+  getAllCustomerBalances,
+  getDashboardTotals,
+  getMyAdminScope,
+  listCreditNotes,
+  listQuotes,
+  creditNotesForPnL,
+  getSupervisorBalance,
+  listAdmins,
+  listMaterials,
+  listPayments,
+  listPendingAdmins,
+  listPublishedTrips,
+  listTrips,
+  listPendingPurchaseBills,
+  listMyUnreadNotifications,
+  listUsers,
+  listVehicles,
+  setActiveTenantId,
+} from "../../src/store";
+import type { CustomerBalance } from "../../src/store";
+import type { CreditNote, Payment, Trip, User } from "../../src/types";
+import { colors, monoFont, radius, spacing } from "../../src/theme";
+import { Card } from "../../src/ui";
+import { apiGetBusinessSettings, apiBackfillPaymentSerials } from "../../src/api";
+import { CustomerCard } from "../../src/CustomerCard";
+import { CustomerRowMenu } from "../../src/CustomerRowMenu";
+import { BizSetupChecklist } from "../../src/BizSetupChecklist";
+import { TenantSwitchSheet } from "../../src/TenantSwitchSheet";
+import { ActionSheet } from "../../src/ActionSheet";
+import { useToast } from "../../src/Toast";
+import { useAuth, hasAccess, hasRoleAtLeast } from "../../src/auth";
+import { useIsSupplier } from "../../src/useIsSupplier";
+import { shouldShowGstReminder } from "../../src/gstReminder";
+import { isPlanEndingSoon } from "../../src/SubscriptionManager";
+import { fullResync, useSyncedLoader } from "../../src/sync";
+import { Bone, ListSkeleton } from "../../src/ListSkeleton";
+import { SuperAdminCenter } from "../../src/SuperAdminCenter";
+
+export default function HomeScreen() {
+  const insets = useSafeAreaInsets();
+  const router = useRouter();
+  const [monthCn, setMonthCn] = useState<{ count: number; total: number; list: CreditNote[] }>({ count: 0, total: 0, list: [] });
+  const [cnSheetOpen, setCnSheetOpen] = useState(false);
+  const [totals, setTotals] = useState({
+    totalDebit: 0,
+    totalCredit: 0,
+    net: 0,
+    tripCount: 0,
+    customerCount: 0,
+  });
+  const [customers, setCustomers] = useState<CustomerBalance[]>([]);
+  // Customer card three-dot menu (same actions as the Customers tab).
+  const [menuRow, setMenuRow] = useState<CustomerBalance | undefined>();
+  const [allCustomers, setAllCustomers] = useState<CustomerBalance[]>([]);
+  const [allPayments, setAllPayments] = useState<Payment[]>([]);
+  const [refreshing, setRefreshing] = useState(false);
+  // Never a factory default like "LoadMaster" (client request, Oct
+  // 2026): starts empty, a skeleton shows until the tenant's real
+  // business name arrives (or the last-known cached brand — offline
+  // opens stay correct too).
+  const [businessName, setBusinessName] = useState("");
+  const [bizLoaded, setBizLoaded] = useState(false);
+  const [logo, setLogo] = useState<string | undefined>();
+  // Business tagline (Profile → Edit Business Profile → Tagline), shown
+  // under the business name. Empty → the generic "Business Ledger" line.
+  const [tagline, setTagline] = useState("");
+  const [logoFailed, setLogoFailed] = useState(false);
+  const { user: me } = useAuth();
+  const isSupplier = useIsSupplier();
+  const isSuperAdmin = me?.role === "super_admin";
+  const [admins, setAdmins] = useState<User[]>([]);
+  const [activeTenant, setActiveTenantState] = useState<string | null>(null);
+  const [showTenantPicker, setShowTenantPicker] = useState(false);
+  // Super Admin Dashboard mode: Home shows ONLY the platform-level
+  // Super Admin panel (no tenant balances / quick actions / customers).
+  const [saDashboardState, setSaDashboard] = useState(true);
+  // Dashboard mode applies ONLY to the Super Admin — other roles always
+  // see the normal Home (fix: default `true` was blanking Admin Home).
+  const saDashboard = isSuperAdmin && saDashboardState;
+  // Super Admin lands on the Dashboard by default — the first load clears
+  // any remembered tenant so the dashboard shows platform-wide data.
+  const saFirstLoad = useRef(true);
+  const [gstReminderActive, setGstReminderActive] = useState(false);
+  const [pendingPurchaseCount, setPendingPurchaseCount] = useState(0);
+  const [pendingAdminCount, setPendingAdminCount] = useState(0);
+  // Super Admin Command Center data: the pending admins list (not just
+  // the badge count) and every trip across tenants (this-month trip
+  // counts per admin in the Tenants overview).
+  const [pendingAdmins, setPendingAdmins] = useState<User[]>([]);
+  const [allTripsList, setAllTripsList] = useState<Trip[]>([]);
+  // Supervisor headcount for the Command Center platform-stats row.
+  const [supervisorCount, setSupervisorCount] = useState(0);
+  // Full users list for the Command Center insights (Active Users card,
+  // Recent Users). Loaded only for super_admin.
+  const [saUsers, setSaUsers] = useState<User[]>([]);
+  const [inAppNotifCount, setInAppNotifCount] = useState(0);
+  // Driver quick-action bottom sheet (New Driver / Driver Performance).
+  const [driverSheetOpen, setDriverSheetOpen] = useState(false);
+  // Live count of trips in "new"/"loading" shown as a badge on the
+  // Trip Overview quick-action tile.
+  const [newTripCount, setNewTripCount] = useState(0);
+  // Supervisor-only: remaining wallet balance shown as an "Advance"
+  // card above the Quick Actions. Populated only when the current
+  // user is a supervisor; ignored for admins/super admins.
+  const [supAdvance, setSupAdvance] = useState<{
+    total: number;
+    remaining: number;
+  }>({ total: 0, remaining: 0 });
+  // Advance-give chooser. Lets the admin pick Supervisor Advance vs
+  // Driver Advance; both options open the Advances page filtered to
+  // the selected mode where cards have inline Give/Settle popups.
+  const [advanceChooserOpen, setAdvanceChooserOpen] = useState(false);
+
+  // True only after the FIRST data fetch completes — keeps skeletons
+  // up and empty states hidden while the backend/local load runs.
+  // (Oct 2026, client request): "first" means FIRST EVER on this
+  // install — once data has loaded, the skeleton never appears again
+  // (not on tab switches, not on cold starts with a warm cache).
+  const [firstLoadDone, setFirstLoadDone] = useState(false);
+  useEffect(() => {
+    AsyncStorage.getItem("gsm:home_loaded_once")
+      .then((v) => {
+        if (v) setFirstLoadDone(true);
+      })
+      .catch(() => {});
+  }, []);
+
+  const load = useCallback(async () => {
+    const [
+      t,
+      c,
+      _trips,
+      pays,
+      _mats,
+      _vehs,
+      ads,
+      active,
+    ] = await Promise.all([
+      getDashboardTotals(),
+      getAllCustomerBalances(),
+      listPublishedTrips(),
+      listPayments(),
+      listMaterials(),
+      listVehicles(),
+      listAdmins(),
+      getActiveTenantId(),
+    ]);
+    setTotals(t);
+    // Credit notes issued this month (dashboard hint under the hero).
+    {
+      // Local month (IST), not UTC — matches the sheet title.
+      const now = new Date();
+      const ym = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}`;
+      // Only customer-linked CNs feed Total Credit → count the same ones.
+      const mine = creditNotesForPnL(await listCreditNotes(), await listQuotes()).filter((c) => c.customerId && c.date.startsWith(ym));
+      setMonthCn({ count: mine.length, total: mine.reduce((s, c) => s + (Number(c.total) || 0) - (Number(c.refunded) || 0), 0), list: mine });
+    }
+    setAllCustomers(c);
+    setAllPayments(pays);
+    setAdmins(ads);
+    if (isSuperAdmin && saFirstLoad.current) {
+      saFirstLoad.current = false;
+      if (active) await setActiveTenantId(null);
+      setActiveTenantState(null);
+    } else {
+      setActiveTenantState(active);
+    }
+    // Count trips sitting in the pre-loading stages ("new" / "loading")
+    // so the Trip Overview quick-action tile can show a live badge.
+    // listTrips (all statuses) rather than listPublishedTrips since
+    // "new" trips are excluded from the published ledger by design.
+    const allTrips = await listTrips();
+    setAllTripsList(allTrips);
+    setNewTripCount(
+      allTrips.filter(
+        (tr) => tr.status === "new" || tr.status === "loading",
+      ).length,
+    );
+    // Trips/materials/vehicles are still fetched for warm cache and
+    // future use, but Home no longer renders them after the search
+    // bar was removed (Sep 2026).
+    void _trips;
+    void _mats;
+    void _vehs;
+    // Admin / Super Admin see the GST monthly reminder from the 14th onward.
+    // IMPORTANT: use `getMyAdminScope()` here so the dismiss key matches
+    // the one written from the Notifications page. Using the raw active
+    // tenant id caused the bell badge to stay lit even after the reminder
+    // was dismissed.
+    if (me?.role !== "supervisor") {
+      const gstScope = await getMyAdminScope();
+      setGstReminderActive(await shouldShowGstReminder(gstScope));
+    } else {
+      setGstReminderActive(false);
+    }
+    // Missing-bill reminder retired — bill photo is now required at
+    // save time on Add Trip, so this list is always empty.
+    if (me?.role !== "supervisor") {
+      const pend = await listPendingPurchaseBills();
+      const today = new Date().getDate();
+      setPendingPurchaseCount(today >= 14 ? pend.length : 0);
+    } else {
+      setPendingPurchaseCount(0);
+    }
+    // Only the Super Admin cares about pending admin registrations.
+    if (me?.role === "super_admin") {
+      const pendAds = await listPendingAdmins();
+      setPendingAdmins(pendAds);
+      setPendingAdminCount(pendAds.length);
+      try {
+        const us = await listUsers();
+        setSaUsers(us);
+        setSupervisorCount(
+          us.filter((u) => u.role === "supervisor").length,
+        );
+      } catch {
+        setSaUsers([]);
+        setSupervisorCount(0);
+      }
+    } else {
+      setPendingAdmins([]);
+      setPendingAdminCount(0);
+      setSaUsers([]);
+      setSupervisorCount(0);
+    }
+    // In-app system notifications (draft trip / follow-up cleared etc.)
+    try {
+      const unread = await listMyUnreadNotifications();
+      setInAppNotifCount(unread.length);
+    } catch {
+      setInAppNotifCount(0);
+    }
+    // Supervisor-only: pull the remaining wallet balance so the
+    // "Advance" card at the top of the Quick Actions section can
+    // show a live number. Zeroed out for admin/super_admin so the
+    // card is only rendered for supervisors.
+    if (me?.role === "supervisor" && me?.id) {
+      try {
+        const bal = await getSupervisorBalance(me.id);
+        setSupAdvance({ total: bal.totalAdvance, remaining: bal.remaining });
+      } catch {
+        setSupAdvance({ total: 0, remaining: 0 });
+      }
+    } else {
+      setSupAdvance({ total: 0, remaining: 0 });
+    }
+    setCustomers(
+      c.sort((a, b) => Math.abs(b.net) - Math.abs(a.net)).slice(0, 6),
+    );
+    // NOTE: firstLoadDone is set by the focus-effect chain (after
+    // fullResync + load), NOT here — the auth-hydration load() alone
+    // must not mark the page ready while the backend pull is still
+    // running (client request, Oct 2026).
+    try {
+      const scope = await getMyAdminScope();
+      // Super Admin viewing a tenant: brand = THAT admin's business, never
+      // the Super Admin's own. All Tenants / Dashboard keep the SA's own.
+      const brandUser =
+        me?.role === "super_admin" && scope
+          ? ads.find((a) => a.id === scope)
+          : me;
+      // The signed-in user's registered business name is already in the
+      // auth payload — paint it instantly without waiting for the
+      // settings fetch (never the "LoadMaster" default, never a
+      // skeleton flash when the name is already known).
+      const eagerName = (brandUser?.businessName || "").trim();
+      if (eagerName) setBusinessName(eagerName);
+      // Instant paint from the last-known brand for this tenant while
+      // the backend answers — no default name is ever shown.
+      try {
+        const raw = await AsyncStorage.getItem("gsm:brand_cache");
+        const map = raw ? JSON.parse(raw) : {};
+        const cached = map[scope || "default"];
+        // Always set (even with no cache entry) so a Super Admin switching
+        // tenants never sees the previous business's tagline.
+        setTagline(cached?.tagline || "");
+        if (cached?.name) {
+          setBusinessName(cached.name);
+          setLogo(cached.logo);
+          setLogoFailed(false);
+        }
+      } catch {
+        /* cache is best-effort */
+      }
+      const s = await apiGetBusinessSettings(scope);
+      // A newer tenant switch started meanwhile — don't overwrite its brand.
+      if (scope !== (await getMyAdminScope())) return;
+      // Prefer the tenant's business settings; fall back to the admin's
+      // registered `user.businessName` (captured on the register-admin
+      // screen) so newly approved admins never see the "Your Business
+      // Name" placeholder — the name they entered on signup shows up
+      // as soon as they log in.
+      const fromSettings = (s.businessName || "").trim();
+      const fromUser = (brandUser?.businessName || brandUser?.name || "").trim();
+      const name = fromSettings || fromUser;
+      const tag = (s.tagline || "").trim();
+      setBusinessName(name);
+      setLogo(s.logo || undefined);
+      setTagline(tag);
+      setLogoFailed(false);
+      try {
+        const raw = await AsyncStorage.getItem("gsm:brand_cache");
+        const map = raw ? JSON.parse(raw) : {};
+        map[scope || "default"] = { name, logo: s.logo || undefined, tagline: tag };
+        await AsyncStorage.setItem("gsm:brand_cache", JSON.stringify(map));
+      } catch {
+        /* cache is best-effort */
+      }
+    } catch {
+      // offline — keep whatever the brand cache gave us
+    } finally {
+      setBizLoaded(true);
+    }
+  }, [me?.role, me?.businessName, me?.id]);
+
+  useFocusEffect(
+    useCallback(() => {
+      // Full resync on every focus so the Home dashboard mirrors the
+      // cloud regardless of local cache staleness. Then load().
+      (async () => {
+        try { await fullResync(); } catch { /* offline */ }
+        // Idempotent housekeeping: any legacy payment without a stored
+        // serial gets its real per-customer number (Oct 2026).
+        apiBackfillPaymentSerials()
+          .then((r) => { if (r?.updated) load(); })
+          .catch(() => {});
+        // Ready only AFTER the sync + load chain completes — the hero
+        // shows a skeleton until then, never a misleading ₹0 / 0 trips.
+        try { await load(); } finally {
+          setFirstLoadDone(true);
+          // First successful load is the ONLY time the skeleton shows;
+          // remember it so tab switches / restarts paint instantly.
+          AsyncStorage.setItem("gsm:home_loaded_once", "1").catch(() => {});
+        }
+      })();
+    }, [load]),
+  );
+  // Re-run load whenever the `load` callback identity changes (e.g. the
+  // auth context finishes hydrating and `me` transitions from undefined
+  // → the signed-in user). Without this, Home stays stuck on the pre-auth
+  // state until the next poll tick or tab-focus.
+  useEffect(() => {
+    load();
+  }, [load]);
+  // Multi-device live sync: refetch instantly when any device pushes a
+  // change (Admin approves a supervisor's trip, Wallet advance added on
+  // another device, new customer, payment, etc.).
+  useSyncedLoader(load);
+
+  const onRefresh = async () => {
+    setRefreshing(true);
+    await load();
+    setRefreshing(false);
+  };
+
+  const custName = useCallback(
+    (cid: string) =>
+      allCustomers.find((cb) => cb.customer.id === cid)?.customer.name || "—",
+    [allCustomers],
+  );
+
+  return (
+    <View style={styles.root}>
+      {/* Fixed header — brand row stays pinned while the page scrolls.
+          The navy gradient paints edge-to-edge behind the status bar
+          (inset padding lives INSIDE the header, not on the root) so no
+          white strip shows at the top of the phone. The sub-line under
+          the business name shows the business tagline (set in Profile),
+          or "Business Ledger" when none is set; supervisors see their
+          own name instead. */}
+      <LinearGradient
+        // Solid brand top that flows straight into the hero's vertical
+        // gradient below — one continuous navy surface, no two-tone
+        // seam between header and hero on any screen size.
+        colors={[colors.brand, colors.brand]}
+        start={{ x: 0, y: 0 }}
+        end={{ x: 0, y: 1 }}
+        style={[styles.fixedHeader, { paddingTop: insets.top + spacing.lg }]}
+      >
+        <View style={styles.heroBrandRow}>
+          <Pressable
+            testID="home-logo-edit"
+            onPress={() => router.push("/profile")}
+            hitSlop={6}
+            style={styles.logoWrap}
+          >
+            {logo && !logoFailed ? (
+              <Image
+                source={{ uri: logo }}
+                style={styles.heroLogo}
+                resizeMode="contain"
+                onError={() => setLogoFailed(true)}
+              />
+            ) : (
+              <View style={[styles.heroLogo, styles.logoPlaceholder]}>
+                <Ionicons
+                  name="image-outline"
+                  size={22}
+                  color="rgba(255,255,255,0.9)"
+                />
+              </View>
+            )}
+            {hasAccess(me, "canEditBranding") ? (
+              <View style={styles.logoEditBadge}>
+                <Ionicons name="pencil" size={10} color="#FFFFFF" />
+              </View>
+            ) : null}
+          </Pressable>
+          <View style={{ flex: 1 }}>
+            {!bizLoaded && !businessName ? (
+              /* Skeleton bar while the tenant's brand loads — never a
+                 default "LoadMaster" label (client request, Oct 2026). */
+              <Bone
+                style={{
+                  width: 150,
+                  height: 18,
+                  backgroundColor: "rgba(255,255,255,0.30)",
+                }}
+              />
+            ) : businessName ? (
+              <Text style={styles.heroBrand} numberOfLines={1} testID="home-business-name">
+                {businessName}
+              </Text>
+            ) : (
+              <Pressable
+                testID="home-name-edit"
+                onPress={() =>
+                  hasAccess(me, "canEditBranding")
+                    ? router.push("/business-settings")
+                    : undefined
+                }
+                disabled={!hasAccess(me, "canEditBranding")}
+              >
+                <Text
+                  style={[styles.heroBrand, styles.heroBrandPlaceholder]}
+                  numberOfLines={1}
+                >
+                  Your Business Name
+                </Text>
+              </Pressable>
+            )}
+            <Text style={styles.heroSub} numberOfLines={1} testID="home-business-tagline">
+              {me?.role === "supervisor"
+                ? `👷 ${me?.name || "Supervisor"}`
+                : tagline || "Business Ledger"}
+            </Text>
+          </View>
+          <Pressable
+            testID="home-followups-bell"
+            onPress={() => router.push("/notifications")}
+            hitSlop={8}
+            style={styles.bellBtn}
+          >
+            <Ionicons name="notifications" size={20} color="#FFFFFF" />
+            {(() => {
+              const followUps = allCustomers.filter(
+                (cb) => cb.customer.followUp,
+              ).length;
+              // Reminders that aren't follow-ups — GST due, pending
+              // purchase bills, admin approvals, tenant plan expiry
+              // (≤7 days, Super Admin only), in-app notifications.
+              // New-trip count is NOT shown here (it already lives on
+              // the Trip Overview tile — per user feedback the blue
+              // bell badge looked noisy).
+              const expiringPlans = isSuperAdmin
+                ? admins.filter(isPlanEndingSoon).length
+                : 0;
+              const otherCount =
+                (gstReminderActive ? 1 : 0) +
+                (pendingPurchaseCount > 0 ? 1 : 0) +
+                pendingAdminCount +
+                expiringPlans +
+                inAppNotifCount;
+              // Split badges: amber = customer follow-ups, red = other
+              // reminders. Each number means exactly one thing.
+              return (
+                <View style={styles.bellBadgeRow} pointerEvents="none">
+                  {followUps > 0 ? (
+                    <View
+                      style={[styles.bellBadge, styles.bellBadgeFollowUp]}
+                      testID="bell-badge-followups"
+                    >
+                      <Text style={styles.bellBadgeText}>{followUps}</Text>
+                    </View>
+                  ) : null}
+                  {otherCount > 0 ? (
+                    <View style={styles.bellBadge} testID="bell-badge-other">
+                      <Text style={styles.bellBadgeText}>{otherCount}</Text>
+                    </View>
+                  ) : null}
+                </View>
+              );
+            })()}
+          </Pressable>
+        </View>
+      </LinearGradient>
+
+      <ScrollView
+        contentContainerStyle={{ paddingBottom: spacing.xl }}
+        refreshControl={<RefreshControl refreshing={refreshing} onRefresh={onRefresh} tintColor="#fff" />}
+      >
+        {/* Scrollable hero body — stats only (admin / super admin). The
+            brand row lives in the fixed header above so it never scrolls
+            away. Supervisors skip this block entirely so no empty dark
+            strip appears under the pinned header. */}
+        {me?.role !== "supervisor" ? (
+        <LinearGradient
+          colors={[colors.brand, colors.surfaceInverse]}
+          start={{ x: 0, y: 0 }}
+          // Vertical (not diagonal): the hero's top edge must be exactly
+          // `brand` across the full width so it meets the fixed header
+          // with no visible colour seam (client report, Oct 2026).
+          end={{ x: 0, y: 1 }}
+          style={styles.hero}
+        >
+          {isSuperAdmin ? (
+            <Pressable
+              testID="home-tenant-switcher"
+              onPress={() => setShowTenantPicker(true)}
+              style={styles.tenantPill}
+            >
+              <Ionicons name="swap-horizontal" size={14} color="#FFFFFF" />
+              <Text style={styles.tenantPillLabel}>Managing:</Text>
+              <Text style={styles.tenantPillValue} numberOfLines={1}>
+                {saDashboard
+                  ? "Super Admin Dashboard"
+                  : activeTenant
+                    ? admins.find((a) => a.id === activeTenant)?.name ||
+                      "Unknown admin"
+                    : "All Tenants"}
+              </Text>
+              <Ionicons name="chevron-down" size={14} color="#FFFFFF" />
+            </Pressable>
+          ) : null}
+
+          {saDashboard ? null : !firstLoadDone ? (
+            /* Skeleton while the first sync+load is in flight — the hero
+               must never flash ₹0 / 0 trips before the backend has
+               actually answered (client request, Oct 2026). */
+            <>
+              <View style={styles.netCard}>
+                <Bone style={{ width: 90, height: 10, alignSelf: "center", backgroundColor: "rgba(255,255,255,0.30)" }} />
+                <Bone style={{ width: 160, height: 28, alignSelf: "center", marginTop: 10, backgroundColor: "rgba(255,255,255,0.30)" }} />
+                <Bone style={{ width: 130, height: 10, alignSelf: "center", marginTop: 10, backgroundColor: "rgba(255,255,255,0.22)" }} />
+              </View>
+              <View style={styles.heroRow}>
+                {[0, 1, 2].map((i) => (
+                  <View key={i} style={styles.metricCard}>
+                    <Bone style={{ width: 30, height: 30, borderRadius: 15, backgroundColor: "rgba(255,255,255,0.22)" }} />
+                    <Bone style={{ width: "70%", height: 9, marginTop: 8, backgroundColor: "rgba(255,255,255,0.22)" }} />
+                    <Bone style={{ width: "55%", height: 14, marginTop: 6, backgroundColor: "rgba(255,255,255,0.30)" }} />
+                  </View>
+                ))}
+              </View>
+            </>
+          ) : (
+          <>
+          <View style={styles.netCard}>
+            <Text style={styles.netLabel}>Net Balance</Text>
+            <Text
+              style={[
+                styles.netAmount,
+                { color: totals.net >= 0 ? colors.error : colors.success },
+              ]}
+              testID="home-net-balance"
+            >
+              {formatCurrency(totals.net)}
+            </Text>
+            <Text style={styles.netHint}>
+              {totals.net >= 0 ? "Customers will pay you" : "You will pay customers"}
+            </Text>
+          </View>
+
+          <View style={styles.heroRow}>
+            <MetricCell
+              icon="arrow-down-circle"
+                label="Total Debit"
+                suffix="(-)"
+                value={formatCurrency(totals.totalDebit)}
+                tone="danger"
+                testID="home-total-debit"
+              />
+              <MetricCell
+                icon="arrow-up-circle"
+                label="Total Credit"
+                suffix="(+)"
+                value={formatCurrency(totals.totalCredit)}
+                tone="success"
+                testID="home-total-credit"
+              />
+              <MetricCell
+                icon="cube"
+                label="Total Trips"
+                value={String(totals.tripCount)}
+                tone="light"
+                testID="home-trip-count"
+              />
+          </View>
+          </>
+          )}
+        </LinearGradient>
+        ) : null}
+
+        {/* Super Admin Command Center — platform-level controls (pending
+            approvals, expiring subscriptions, tenants overview) pinned
+            to the top of Home. Rendered only for the super_admin role;
+            admins/supervisors/drivers never see it. */}
+        {/* Selected-tenant view shows ONLY that admin's business data —
+            the Super Admin panel is hidden while a tenant is selected. */}
+        {isSuperAdmin && !activeTenant ? (
+          <SuperAdminCenter
+            admins={admins}
+            pendingAdmins={pendingAdmins}
+            trips={allTripsList}
+            activeTenant={activeTenant}
+            dashboardMode={saDashboard}
+            onSwitchTenant={async (id) => {
+              setSaDashboard(false);
+              await setActiveTenantId(id);
+              setActiveTenantState(id);
+              await load();
+            }}
+            onViewAllTenants={() => setShowTenantPicker(true)}
+            supervisorCount={supervisorCount}
+            payments={allPayments}
+            users={saUsers}
+            outstanding={Math.max(0, totals.net)}
+            onChanged={load}
+          />
+        ) : null}
+
+        {me?.role === "admin" ? <BizSetupChecklist userId={me.id} /> : null}
+
+        {/* Search bar removed per user request (Sep 2026) — Home stays
+            focused on the balance hero + quick actions; full search
+            remains available on the Trips and Customers tabs. */}
+
+        {/* Plan expiry reminder for Admins — shows 7 days before the
+            subscription ends (or once it has ended). */}
+
+        {!saDashboard ? (
+        <>
+        {/* Supervisor: compact Advance/Wallet card + supervisor-specific
+            Quick Actions (Add Trip, New Customer, Attendance, Expenses,
+            Add Material, Add Vehicle, Add Driver). Admins/Super Admins
+            see the classic Quick Actions grid below. */}
+        {me?.role === "supervisor" ? (
+          <>
+            <View style={styles.section}>
+              <Pressable
+                testID="home-supervisor-advance"
+                onPress={() => router.push(`/supervisor-balance/${me!.id}`)}
+                style={({ pressed }) => [
+                  styles.walletCard,
+                  pressed && { opacity: 0.92 },
+                ]}
+              >
+                <View style={styles.walletBadge}>
+                  <MaterialCommunityIcons
+                    name="wallet-outline"
+                    size={26}
+                    color="#2563EB"
+                  />
+                </View>
+                <View style={{ flex: 1 }}>
+                  <Text style={styles.walletLabel}>MY WALLET</Text>
+                  <Text style={styles.walletValue}>
+                    ₹
+                    {Math.round(supAdvance.remaining).toLocaleString("en-IN")}
+                    .00
+                  </Text>
+                  <Text style={styles.walletHint}>
+                    Advance received ₹
+                    {Math.round(supAdvance.total).toLocaleString("en-IN")}.00
+                  </Text>
+                </View>
+                <Ionicons name="chevron-forward" size={22} color="#2563EB" />
+              </Pressable>
+            </View>
+
+            <View style={styles.section}>
+              <Text style={styles.sectionTitle}>Quick Actions</Text>
+              <View style={styles.actionsGrid}>
+                <ActionTile
+                  testID="home-sup-create-new-trip"
+                  iconSet="mdi"
+                  iconName="clipboard-plus-outline"
+                  label="Create Trip"
+                  onPress={() => router.push("/create-new-trip")}
+                  iconColor="#2563EB"
+                  disabled={!hasAccess(me, "canAccessTrips")}
+                  disabledReason="Ask your admin to grant Trips access."
+                />
+                <ActionTile
+                  testID="home-sup-trip-overview"
+                  iconSet="mdi"
+                  iconName="clipboard-list-outline"
+                  label="Assign Trip"
+                  onPress={() => router.push("/trip-overview")}
+                  iconColor="#7C3AED"
+                  badge={newTripCount}
+                  disabled={!hasAccess(me, "canAccessTrips")}
+                  disabledReason="Ask your admin to grant Trips access."
+                />
+                <ActionTile
+                  testID="home-sup-add-trip"
+                  iconSet="ion"
+                  iconName="add"
+                  label="Add Trip"
+                  onPress={() => router.push("/add-trip")}
+                  iconColor="#DC2626"
+                  disabled={!hasAccess(me, "canAccessTrips")}
+                  disabledReason="Ask your admin to grant Trips access."
+                />
+                <ActionTile
+                  testID="home-sup-add-customer"
+                  iconSet="ion"
+                  iconName="person"
+                  label="Add Customer"
+                  onPress={() => router.push("/add-customer")}
+                  iconColor="#2563EB"
+                  disabled={!hasAccess(me, "canAddCustomer")}
+                  disabledReason="Ask your admin to grant the Add Customer permission."
+                />
+                <ActionTile
+                  testID="home-sup-attendance"
+                  iconSet="ion"
+                  iconName="calendar"
+                  label="Attendance"
+                  onPress={() => router.push("/attendance")}
+                  iconColor="#7C3AED"
+                  disabled={!hasAccess(me, "canMarkAttendance")}
+                  disabledReason="Ask your admin to grant the Attendance permission."
+                />
+                <ActionTile
+                  testID="home-sup-expenses"
+                  iconSet="mdi"
+                  iconName="receipt"
+                  label="Expenses"
+                  onPress={() => router.push("/add-expense")}
+                  iconColor="#DC2626"
+                  disabled={!hasAccess(me, "canAddExpense")}
+                  disabledReason="Ask your admin to grant the Expenses permission."
+                />
+                <ActionTile
+                  testID="home-sup-add-material"
+                  iconSet="mdi"
+                  iconName="cube-outline"
+                  label="Add Material"
+                  onPress={() => router.push("/add-material")}
+                  iconColor="#F59E0B"
+                  disabled={!hasAccess(me, "canAccessMaterials")}
+                  disabledReason="Ask your admin to grant Materials access."
+                />
+                <ActionTile
+                  testID="home-sup-add-vehicle"
+                  iconSet="mdi"
+                  iconName="truck"
+                  label="Add Vehicle"
+                  onPress={() => router.push("/add-vehicle")}
+                  iconColor="#0EA5E9"
+                  disabled={!hasAccess(me, "canAddVehicle")}
+                  disabledReason="Ask your admin to grant the Add Vehicle permission."
+                />
+                <ActionTile
+                  testID="home-sup-add-driver"
+                  iconSet="ion"
+                  iconName="person-add"
+                  label="Add Driver"
+                  onPress={() => router.push("/add-driver")}
+                  iconColor="#14B8A6"
+                  disabled={!hasAccess(me, "canAddDriver")}
+                  disabledReason="Ask your admin to grant the Add Driver permission."
+                />
+                <ActionTile
+                  testID="home-sup-purchase-bills"
+                  iconSet="mdi"
+                  iconName="file-document-outline"
+                  label="Purchase Bills"
+                  onPress={() => router.push("/purchase-bills")}
+                  iconColor="#0891B2"
+                />
+                <ActionTile
+                  testID="home-sup-my-profile"
+                  iconSet="ion"
+                  iconName="person-circle"
+                  label="My Profile"
+                  onPress={() => router.push("/profile")}
+                  iconColor="#6366F1"
+                />
+              </View>
+            </View>
+          </>
+        ) : (
+        <>
+        {/* Quick actions — 4-column × 2-row grid with soft pastel tiles.
+            Each visible tile checks its permission gate first; hidden
+            tiles are silently skipped so the grid stays symmetrical
+            for any role. */}
+        <View style={styles.section}>
+          <Text style={styles.sectionTitle}>Quick Actions</Text>
+          <View style={styles.actionsGrid}>
+            {hasAccess(me, "canAccessTrips") ? (
+              <ActionTile
+                testID="home-action-create-new-trip"
+                iconSet="mdi"
+                iconName="clipboard-plus-outline"
+                label="Create Trip"
+                onPress={() => router.push("/create-new-trip")}
+                iconColor="#2563EB"
+              />
+            ) : null}
+            {hasAccess(me, "canAccessTrips") ? (
+              <ActionTile
+                testID="home-action-trip-overview"
+                iconSet="mdi"
+                iconName="clipboard-list-outline"
+                label="Assign Trip"
+                onPress={() => router.push("/trip-overview")}
+                iconColor="#7C3AED"
+                badge={newTripCount}
+              />
+            ) : null}
+            {hasAccess(me, "canAccessTrips") ? (
+              <ActionTile
+                testID="home-action-add-trip"
+                iconSet="ion"
+                iconName="add"
+                label="Add Trip"
+                onPress={() => router.push("/add-trip")}
+                iconColor="#DC2626"
+              />
+            ) : null}
+            {hasAccess(me, "canAccessDrivers") ? (
+              <ActionTile
+                testID="home-action-driver"
+                iconSet="mdi"
+                iconName="steering"
+                label="Drivers"
+                onPress={() => setDriverSheetOpen(true)}
+                iconColor="#EA580C"
+              />
+            ) : null}
+            {/* Quotes tile removed from Quick Actions per user request
+                (Oct 2026) — /quotes is still reachable via Manage.
+                Material Suppliers get a Quotation tile back. */}
+            {isSupplier && hasAccess(me, "canAccessQuotesInvoices") ? (
+              <ActionTile
+                testID="home-action-quotation"
+                iconSet="ion"
+                iconName="document-text-outline"
+                label="Quotation"
+                onPress={() => router.push("/quotes")}
+                iconColor="#0891B2"
+              />
+            ) : null}
+            {hasAccess(me, "canAccessQuotesInvoices") ? (
+              <ActionTile
+                testID="home-action-invoices"
+                iconSet="ion"
+                iconName="receipt-outline"
+                label="Invoices"
+                onPress={() => router.push("/invoices")}
+                iconColor="#16A34A"
+              />
+            ) : null}
+            {/* GST Statement + GST Purchase Bills tiles removed from Quick
+                Actions per user request (Oct 2026) — both still reachable
+                via Manage → Reports. Only Manage stays from that group. */}
+            {hasAccess(me, "canAccessExpenses") ? (
+              <ActionTile
+                testID="home-action-expenses"
+                iconSet="mdi"
+                iconName="receipt"
+                label="Expenses"
+                onPress={() => router.push("/add-expense")}
+                iconColor="#DC2626"
+              />
+            ) : null}
+            <ActionTile
+              testID="home-action-manage"
+              iconSet="ion"
+              iconName="menu"
+              label="Manage"
+              onPress={() => router.push("/manage")}
+              iconColor="#3B82F6"
+            />
+            {hasRoleAtLeast(me?.role, "admin") ? (
+              <ActionTile
+                testID="home-action-advance-give"
+                iconSet="mdi"
+                iconName="hand-coin-outline"
+                label="Give Advance"
+                onPress={() => setAdvanceChooserOpen(true)}
+                iconColor="#14B8A6"
+              />
+            ) : null}
+            {hasRoleAtLeast(me?.role, "admin") ? (
+              <ActionTile
+                testID="home-action-users"
+                iconSet="ion"
+                iconName="people"
+                label="Users"
+                onPress={() => router.push("/users")}
+                iconColor="#2563EB"
+              />
+            ) : null}
+          </View>
+        </View>
+        </>
+        )}
+
+        {/* Follow-ups moved to dedicated /notifications screen */}
+
+        {/* Recent Trips section removed per user request (Jun 2026). Users can
+            tap the Trips tab or "View all" on other cards to reach the full
+            trip list. */}
+
+        {me?.role !== "supervisor" ? (
+        <>
+        {/* Recent payments (last 3) — Admin/Super Admin only */}
+        <View style={styles.section}>
+          <View style={styles.sectionHeaderRow}>
+            <Text style={styles.sectionTitle}>Recent Payments</Text>
+            <Pressable
+              testID="home-view-all-payments"
+              onPress={() => router.push("/add-payment")}
+            >
+              <Text style={styles.link}>+ Add →</Text>
+            </Pressable>
+          </View>
+          {!firstLoadDone && allPayments.length === 0 ? (
+            <ListSkeleton rows={2} />
+          ) : allPayments.length === 0 ? (
+            <Card>
+              <Text style={styles.emptyTitle}>No payments yet</Text>
+              <Text style={styles.emptyText}>
+                Record your first payment to see cash-in at a glance.
+              </Text>
+              <Pressable
+                testID="home-empty-add-payment"
+                onPress={() => router.push("/add-payment")}
+                style={styles.emptyCta}
+              >
+                <Text style={styles.emptyCtaText}>+ Add Payment</Text>
+              </Pressable>
+            </Card>
+          ) : (
+            [...allPayments]
+              .sort((a, b) => {
+                // Freshly recorded payment shows first, tie-break on date.
+                const ca = a.createdAt || "";
+                const cb = b.createdAt || "";
+                if (ca !== cb) return ca < cb ? 1 : -1;
+                return a.date < b.date ? 1 : -1;
+              })
+              .slice(0, 3)
+              .map((p) => (
+                <Pressable
+                  key={p.id}
+                  testID={`home-recent-payment-${p.id}`}
+                  onPress={() => router.push(`/customer/${p.customerId}`)}
+                  style={({ pressed }) => [
+                    styles.tripRow,
+                    pressed && { opacity: 0.85 },
+                  ]}
+                >
+                  <View style={styles.payIcon}>
+                    <Ionicons name="cash" size={16} color={colors.success} />
+                  </View>
+                  <View style={{ flex: 1 }}>
+                    <View style={styles.tripTopRow}>
+                      <Text style={styles.tripCust} numberOfLines={1}>
+                        {custName(p.customerId)}
+                      </Text>
+                      <Text style={[styles.tripAmt, { color: colors.success }]}>
+                        +{formatCurrency(p.amount)}
+                      </Text>
+                    </View>
+                    <Text style={styles.tripMeta} numberOfLines={1}>
+                      {formatDate(p.date)}
+                      {p.method ? `  ${p.method}` : ""}
+                      {p.note &&
+                      p.note.trim().toLowerCase() !==
+                        (p.method || "").trim().toLowerCase()
+                        ? `  ${p.note}`
+                        : ""}
+                    </Text>
+                  </View>
+                  <Ionicons
+                    name="chevron-forward"
+                    size={16}
+                    color={colors.muted}
+                  />
+                </Pressable>
+              ))
+          )}
+        </View>
+
+        {/* Recent customers */}
+        <View style={styles.section}>
+          <View style={styles.sectionHeaderRow}>
+            <Text style={styles.sectionTitle}>Customers</Text>
+            <Pressable
+              testID="home-view-all-customers"
+              onPress={() => router.push("/(tabs)/customers")}
+            >
+              <Text style={styles.link}>View all →</Text>
+            </Pressable>
+          </View>
+          {!firstLoadDone && customers.length === 0 ? (
+            <ListSkeleton rows={2} />
+          ) : customers.length === 0 ? (
+            <Card>
+              <Text style={styles.emptyTitle}>No customers yet</Text>
+              <Text style={styles.emptyText}>
+                Add your first customer to start tracking trips and payments.
+              </Text>
+              <Pressable
+                testID="home-empty-add-customer"
+                onPress={() => router.push("/add-customer")}
+                style={styles.emptyCta}
+              >
+                <Text style={styles.emptyCtaText}>+ New Customer</Text>
+              </Pressable>
+            </Card>
+          ) : (
+            customers.map((c) => (
+              <CustomerCard
+                key={c.customer.id}
+                testID={`home-customer-row-${c.customer.id}`}
+                name={c.customer.name}
+                phone={c.customer.phone}
+                gstin={c.customer.gstin}
+                tripCount={c.tripCount}
+                invoiceCount={c.invoiceCount}
+                pendingGstCount={c.pendingGstCount}
+                net={c.net}
+                lastActivity={c.lastActivity}
+                onPress={() => router.push(`/customer/${c.customer.id}`)}
+                onMore={() => setMenuRow(c)}
+              />
+            ))
+          )}
+        </View>
+
+        {/* Manage rows moved to /manage screen (Quick Actions → Manage) */}
+        </>
+        ) : null}
+        </>
+        ) : null}
+      </ScrollView>
+      {isSuperAdmin ? (
+        <TenantSwitchSheet
+          visible={showTenantPicker}
+          onClose={() => setShowTenantPicker(false)}
+          selectedId={saDashboard ? "__sa_dashboard__" : activeTenant || "__all__"}
+          admins={admins}
+          initialPinned={(me as any)?.pinnedTenantIds}
+          onSelect={async (id) => {
+            if (id === "__sa_dashboard__") {
+              setSaDashboard(true);
+              await setActiveTenantId(null);
+              setActiveTenantState(null);
+              await load();
+              return;
+            }
+            setSaDashboard(false);
+            const next = id === "__all__" ? null : id;
+            await setActiveTenantId(next);
+            setActiveTenantState(next);
+            await load();
+          }}
+        />
+      ) : null}
+
+      <CustomerRowMenu
+        testIDPrefix="home-customer"
+        row={menuRow}
+        onClose={() => setMenuRow(undefined)}
+        onChanged={load}
+        isSupervisor={me?.role === "supervisor"}
+      />
+
+      <ActionSheet
+        testID="home-cn-sheet"
+        visible={cnSheetOpen}
+        onClose={() => setCnSheetOpen(false)}
+        title={`Credit Notes · ${new Date().toLocaleString("en-IN", { month: "long", year: "numeric" })}`}
+        subtitle={`${monthCn.count} issued · ${formatCurrency(monthCn.total)} (included in Total Credit)`}
+        actions={monthCn.list.map((c) => ({
+          key: c.id,
+          label: `${c.number} · ${c.billToName} · −\u00A0${formatCurrency(Number(c.total) || 0)}`,
+          ionicon: "receipt-outline",
+          tone: "default" as const,
+          testID: `home-cn-item-${c.id}`,
+          onPress: () => {
+            setCnSheetOpen(false);
+            router.push((c.customerId ? `/customer/${c.customerId}?highlight=${c.invoiceId}` : "/invoices") as any);
+          },
+        }))}
+      />
+      {/* Advance Give — step 1: pick Supervisor vs Driver.
+          Each option opens a filtered view of the Advances page so the
+          admin sees only the relevant cards. */}
+      <ActionSheet
+        testID="advance-chooser-sheet"
+        visible={advanceChooserOpen}
+        onClose={() => setAdvanceChooserOpen(false)}
+        title="Give Advance To"
+        subtitle="Pick who you want to pay the advance to"
+        actions={[
+          {
+            key: "supervisor",
+            label: "Supervisor Advance",
+            icon: "👔",
+            tone: "brand",
+            testID: "advance-chooser-supervisor",
+            onPress: () =>
+              router.push("/supervisor-advances?mode=supervisor"),
+          },
+          ...(hasAccess(me, "canAccessDrivers")
+            ? [
+                {
+                  key: "driver",
+                  label: "Driver Advance",
+                  icon: "🚚",
+                  tone: "brand" as const,
+                  testID: "advance-chooser-driver",
+                  onPress: () => router.push("/supervisor-advances?mode=driver"),
+                },
+              ]
+            : []),
+        ]}
+      />
+
+      {/* Advance Give — step 2 was previously a driver picker modal
+          here; it has been removed in favour of the mode=driver filter
+          on the Advances page which shows driver cards with inline
+          Give Advance / Settle Paid popups. */}
+
+      {/* Driver quick action — bottom sheet with three options:
+          New Driver, Driver Performance and Driver Advance. */}
+      <DriverSheet
+        visible={driverSheetOpen}
+        onClose={() => setDriverSheetOpen(false)}
+        onNewDriver={() => router.push("/add-driver")}
+        onPerformance={() => router.push("/driver-performance")}
+        onAdvance={() => router.push("/supervisor-advances?mode=driver")}
+      />
+    </View>
+  );
+}
+
+/** Driver quick-action bottom sheet — slides up smoothly from the
+ *  bottom over the dimmed Home screen with three options:
+ *  New Driver, Driver Performance and Driver Advance (the Advances
+ *  page filtered to driver cards — same target as the Advance Give
+ *  chooser's "Driver Advance" option). Dismiss by tapping the backdrop
+ *  or swiping the sheet down (grabber gesture). */
+function DriverSheet({
+  visible,
+  onClose,
+  onNewDriver,
+  onPerformance,
+  onAdvance,
+}: {
+  visible: boolean;
+  onClose: () => void;
+  onNewDriver: () => void;
+  onPerformance: () => void;
+  onAdvance: () => void;
+}) {
+  const insets = useSafeAreaInsets();
+  const translateY = useRef(new Animated.Value(0)).current;
+
+  useEffect(() => {
+    if (visible) translateY.setValue(0);
+  }, [visible, translateY]);
+
+  const closeAnimated = useCallback(() => {
+    Animated.timing(translateY, {
+      toValue: 400,
+      duration: 180,
+      useNativeDriver: true,
+    }).start(() => {
+      onClose();
+      translateY.setValue(0);
+    });
+  }, [translateY, onClose]);
+
+  // Swipe-down to dismiss. The responder only claims MOVE gestures
+  // (dy > 4) so normal taps still reach the option buttons.
+  const pan = useRef(
+    PanResponder.create({
+      onStartShouldSetPanResponder: () => false,
+      onMoveShouldSetPanResponder: (_e, g) => g.dy > 4,
+      onPanResponderMove: (_e, g) => {
+        if (g.dy > 0) translateY.setValue(g.dy);
+      },
+      onPanResponderRelease: (_e, g) => {
+        if (g.dy > 80 || g.vy > 0.5) {
+          closeAnimated();
+        } else {
+          Animated.spring(translateY, {
+            toValue: 0,
+            useNativeDriver: true,
+          }).start();
+        }
+      },
+    }),
+  ).current;
+
+  return (
+    <Modal
+        statusBarTranslucent
+        navigationBarTranslucent
+      visible={visible}
+      animationType="slide"
+      transparent
+      onRequestClose={onClose}
+    >
+      <View style={styles.dsheetBackdrop}>
+        <Pressable
+          testID="driver-sheet-backdrop"
+          style={{ flex: 1 }}
+          onPress={onClose}
+        />
+        <Animated.View
+          testID="driver-sheet"
+          style={[
+            styles.dsheet,
+            {
+              paddingBottom: Math.max(insets.bottom, spacing.md),
+              transform: [{ translateY }],
+            },
+          ]}
+          {...pan.panHandlers}
+        >
+          <View style={styles.dsheetGrabber} />
+          <Text style={styles.dsheetTitle}>Driver</Text>
+          <Text style={styles.dsheetSubtitle}>Choose an option</Text>
+          <View style={{ marginTop: spacing.md }}>
+            <Pressable
+              testID="driver-sheet-new"
+              onPress={() => {
+                onClose();
+                // Defer navigation slightly so the sheet can unmount first.
+                setTimeout(onNewDriver, 60);
+              }}
+              style={({ pressed }) => [
+                styles.dsheetOption,
+                pressed && { opacity: 0.85 },
+              ]}
+            >
+              <Text style={styles.dsheetOptionEmoji}>👤</Text>
+              <Text style={styles.dsheetOptionLabel}>New Driver</Text>
+            </Pressable>
+            <Pressable
+              testID="driver-sheet-performance"
+              onPress={() => {
+                onClose();
+                setTimeout(onPerformance, 60);
+              }}
+              style={({ pressed }) => [
+                styles.dsheetOption,
+                pressed && { opacity: 0.85 },
+              ]}
+            >
+              <Text style={styles.dsheetOptionEmoji}>📊</Text>
+              <Text style={styles.dsheetOptionLabel}>Driver Performance</Text>
+            </Pressable>
+            <Pressable
+              testID="driver-sheet-advance"
+              onPress={() => {
+                onClose();
+                setTimeout(onAdvance, 60);
+              }}
+              style={({ pressed }) => [
+                styles.dsheetOption,
+                pressed && { opacity: 0.85 },
+              ]}
+            >
+              <Text style={styles.dsheetOptionEmoji}>🚚</Text>
+              <Text style={styles.dsheetOptionLabel}>Driver Advance</Text>
+            </Pressable>
+          </View>
+          <Pressable
+            testID="driver-sheet-cancel"
+            onPress={onClose}
+            style={({ pressed }) => [
+              styles.dsheetCancel,
+              pressed && { opacity: 0.85 },
+            ]}
+          >
+            <Text style={styles.dsheetCancelText}>Cancel</Text>
+          </Pressable>
+        </Animated.View>
+      </View>
+    </Modal>
+  );
+}
+
+function ManageRow({
+  icon,
+  label,
+  hint,
+  onPress,
+  testID,
+}: {
+  icon: string;
+  label: string;
+  hint: string;
+  onPress: () => void;
+  testID?: string;
+}) {
+  // Kept for future use; Manage rows now live in /manage
+  return (
+    <Pressable
+      testID={testID}
+      onPress={onPress}
+      style={({ pressed }) => [styles.manageRow, pressed && { opacity: 0.85 }]}
+    >
+      <View style={styles.manageIcon}>
+        <Text style={styles.manageIconText}>{icon}</Text>
+      </View>
+      <View style={{ flex: 1 }}>
+        <Text style={styles.manageLabel}>{label}</Text>
+        <Text style={styles.manageHint}>{hint}</Text>
+      </View>
+      <Text style={{ color: colors.muted, fontSize: 18 }}>›</Text>
+    </Pressable>
+  );
+}
+// Suppress unused-var warning while keeping the helper for future reuse
+void ManageRow;
+
+function MetricCell({
+  icon,
+  label,
+  suffix,
+  value,
+  tone,
+  testID,
+  chip,
+}: {
+  icon: React.ComponentProps<typeof Ionicons>["name"];
+  label: string;
+  suffix?: string;
+  value: string;
+  tone: "danger" | "success" | "light";
+  testID?: string;
+  /** Small tappable tag under the value (e.g. this month's credit notes). */
+  chip?: { label: string; onPress: () => void; testID?: string };
+}) {
+  const valueColor =
+    tone === "danger" ? "#FCA5A5" : tone === "success" ? "#86EFAC" : "#FFFFFF";
+  const narrow = useWindowDimensions().width < 360;
+  const iconBg =
+    tone === "danger"
+      ? "rgba(252,165,165,0.18)"
+      : tone === "success"
+        ? "rgba(134,239,172,0.18)"
+        : "rgba(255,255,255,0.18)";
+  const iconColor =
+    tone === "danger" ? "#FCA5A5" : tone === "success" ? "#86EFAC" : "#FFFFFF";
+  return (
+    <View style={styles.metricCard}>
+      <View style={[styles.metricIconWrap, { backgroundColor: iconBg }]}>
+        <Ionicons name={icon} size={16} color={iconColor} />
+      </View>
+      <Text style={styles.metricLabel} numberOfLines={2}>
+        {label}
+        {suffix ? (
+          <Text style={[styles.metricLabel, { color: valueColor }]}>
+            {" "}{suffix}
+          </Text>
+        ) : null}
+      </Text>
+      {/* Own full-width row; the value stays pinned to the bottom. */}
+      {chip ? (
+        <Pressable testID={chip.testID} onPress={chip.onPress} hitSlop={{ top: 12, bottom: 12, left: 8, right: 8 }} style={styles.metricChip} accessibilityLabel="This month's credit notes">
+          <Text style={styles.metricChipText} numberOfLines={1}>{chip.label}</Text>
+        </Pressable>
+      ) : null}
+      <Text
+        testID={testID}
+        style={[
+          styles.metricValue,
+          { color: valueColor },
+          // Web ignores adjustsFontSizeToFit → step the size down for long
+          // amounts (e.g. ₹1,31,250.00) so small phones never cut them.
+          narrow && value.length >= 12 ? { fontSize: 10 } : narrow && value.length >= 9 ? { fontSize: 12 } : value.length >= 12 ? { fontSize: 12 } : null,
+        ]}
+        numberOfLines={1}
+        adjustsFontSizeToFit
+        minimumFontScale={0.6}
+      >
+        {value}
+      </Text>
+    </View>
+  );
+}
+
+function ActionTile({
+  iconSet,
+  iconName,
+  label,
+  onPress,
+  iconColor,
+  bgColor,
+  disabled,
+  disabledReason,
+  testID,
+  badge,
+}: {
+  iconSet: "ion" | "mdi";
+  iconName: string;
+  label: string;
+  onPress: () => void;
+  /** SOLID accent colour for the icon square (e.g. #EF4444). */
+  iconColor: string;
+  /** Kept for backward-compat with the pastel variant; not used
+   *  by the new white-card + solid-icon-square design. */
+  bgColor?: string;
+  /** When true, the tile stays visible in the same position but is
+   *  greyed out and taps show `disabledReason` via a toast instead
+   *  of navigating anywhere. */
+  disabled?: boolean;
+  disabledReason?: string;
+  testID?: string;
+  /** Optional red count bubble pinned to the tile's top-right corner
+   *  (e.g. "3 new trips awaiting loading" on Trip Overview). */
+  badge?: number;
+}) {
+  const IconCmp: any = iconSet === "ion" ? Ionicons : MaterialCommunityIcons;
+  const toast = useToast();
+  // `bgColor` is intentionally unread — the new tile draws a solid
+  // coloured square around a white icon glyph, so the pastel
+  // background prop is no longer needed. Kept in the signature so
+  // existing call-sites don't have to change.
+  void bgColor;
+  const handlePress = () => {
+    if (disabled) {
+      toast.show(
+        disabledReason ||
+          "Not allowed. Ask your admin to enable this permission.",
+        "info",
+      );
+      return;
+    }
+    onPress();
+  };
+  return (
+    <Pressable
+      testID={testID}
+      onPress={handlePress}
+      style={({ pressed }) => [
+        styles.actionTile,
+        pressed && !disabled ? { opacity: 0.85 } : null,
+        disabled ? styles.actionTileDisabled : null,
+      ]}
+    >
+      <View
+        style={[
+          styles.actionIcon,
+          { backgroundColor: disabled ? "#CBD5E1" : iconColor },
+        ]}
+      >
+        <IconCmp name={iconName as any} size={24} color="#FFFFFF" />
+      </View>
+      {badge && badge > 0 ? (
+        <View style={styles.tileBadge} testID={testID ? `${testID}-badge` : undefined}>
+          <Text style={styles.tileBadgeText}>{badge}</Text>
+        </View>
+      ) : null}
+      <Text
+        style={[
+          styles.actionLabel,
+          disabled ? styles.actionLabelDisabled : null,
+        ]}
+        numberOfLines={2}
+      >
+        {label}
+      </Text>
+    </Pressable>
+  );
+}
+
+const styles = StyleSheet.create({
+  root: { flex: 1, backgroundColor: colors.surfaceSecondary },
+  fixedHeader: {
+    paddingHorizontal: spacing.lg,
+    paddingTop: spacing.lg,
+    paddingBottom: spacing.md,
+  },
+  hero: {
+    paddingHorizontal: spacing.lg,
+    paddingTop: spacing.sm,
+    paddingBottom: spacing.xl,
+    borderBottomLeftRadius: 24,
+    borderBottomRightRadius: 24,
+  },
+  heroBrandRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: spacing.md,
+  },
+  heroLogo: {
+    width: 52,
+    height: 52,
+    borderRadius: 12,
+    backgroundColor: "#FFFFFF",
+  },
+  logoWrap: {
+    position: "relative",
+  },
+  logoPlaceholder: {
+    backgroundColor: "rgba(255,255,255,0.14)",
+    borderWidth: 1,
+    borderColor: "rgba(255,255,255,0.35)",
+    borderStyle: "dashed",
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  logoEditBadge: {
+    position: "absolute",
+    right: -4,
+    bottom: -4,
+    width: 20,
+    height: 20,
+    borderRadius: 10,
+    backgroundColor: colors.brand,
+    borderWidth: 2,
+    borderColor: "#FFFFFF",
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  heroBrand: {
+    color: "#FFFFFF",
+    fontSize: 17,
+    fontWeight: "600",
+    letterSpacing: 0.3,
+  },
+  heroBrandPlaceholder: {
+    color: "rgba(255,255,255,0.55)",
+    fontStyle: "italic",
+    fontWeight: "600",
+  },
+  heroSub: {
+    color: "#CBD5E1",
+    fontSize: 12,
+    marginTop: 2,
+  },
+  bellBtn: {
+    width: 40,
+    height: 40,
+    borderRadius: 20,
+    alignItems: "center",
+    justifyContent: "center",
+    backgroundColor: "rgba(255,255,255,0.14)",
+    position: "relative",
+  },
+  tenantPill: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 6,
+    alignSelf: "flex-start",
+    paddingHorizontal: 10,
+    paddingVertical: 6,
+    backgroundColor: "rgba(255,255,255,0.18)",
+    borderRadius: 999,
+    marginTop: spacing.sm,
+    marginBottom: spacing.xs,
+    maxWidth: "100%",
+  },
+  tenantPillLabel: {
+    color: "rgba(255,255,255,0.85)",
+    fontSize: 11,
+    fontWeight: "600",
+    letterSpacing: 0.3,
+    textTransform: "uppercase",
+  },
+  tenantPillValue: {
+    color: "#FFFFFF",
+    fontSize: 13,
+    fontWeight: "700",
+    flexShrink: 1,
+  },
+  bellBadgeRow: {
+    position: "absolute",
+    top: -6,
+    right: -6,
+    flexDirection: "row",
+    gap: 3,
+  },
+  bellBadge: {
+    minWidth: 18,
+    height: 18,
+    paddingHorizontal: 5,
+    borderRadius: 9,
+    backgroundColor: "#DC2626",
+    alignItems: "center",
+    justifyContent: "center",
+    borderWidth: 2,
+    borderColor: colors.brand,
+  },
+  // Amber = customer follow-ups
+  bellBadgeFollowUp: {
+    backgroundColor: "#D97706",
+  },
+  bellBadgeText: {
+    color: "#FFFFFF",
+    fontSize: 10,
+    fontWeight: "900",
+    lineHeight: 12,
+  },
+  netCard: {
+    marginTop: spacing.lg,
+    backgroundColor: "rgba(255,255,255,0.06)",
+    borderRadius: radius.md,
+    padding: spacing.lg,
+    borderWidth: 1,
+    borderColor: "rgba(255,255,255,0.14)",
+  },
+  netLabel: {
+    color: "#CBD5E1",
+    fontSize: 12,
+    letterSpacing: 0.8,
+    textTransform: "uppercase",
+    fontWeight: "700",
+  },
+  netAmount: {
+    fontFamily: monoFont,
+    fontSize: 26,
+    fontWeight: "700",
+    marginTop: spacing.xs,
+  },
+  metricChip: { alignSelf: "stretch", minHeight: 22, justifyContent: "center", marginTop: 4, marginBottom: 4, paddingHorizontal: 4, paddingVertical: 3, borderRadius: 999, alignItems: "center", backgroundColor: "rgba(134,239,172,0.18)", borderWidth: 1, borderColor: "rgba(134,239,172,0.45)" },
+  metricChipText: { color: "#86EFAC", fontSize: 9.5, fontWeight: "800" },
+  netHint: {
+    color: "#94A3B8",
+    fontSize: 12,
+    marginTop: spacing.xs,
+  },
+  heroRow: {
+    flexDirection: "row",
+    alignItems: "stretch",
+    marginTop: spacing.lg,
+    gap: 8,
+  },
+  metricCard: {
+    flex: 1,
+    backgroundColor: "rgba(255,255,255,0.08)",
+    borderColor: "rgba(255,255,255,0.14)",
+    borderWidth: 1,
+    borderRadius: 12,
+    padding: 10,
+    minHeight: 84,
+  },
+  metricIconWrap: {
+    width: 26,
+    height: 26,
+    borderRadius: 13,
+    alignItems: "center",
+    justifyContent: "center",
+    marginBottom: 6,
+  },
+  metricLabel: {
+    color: "#CBD5E1",
+    fontSize: 9.5,
+    letterSpacing: 0.4,
+    textTransform: "uppercase",
+    fontWeight: "800",
+    marginBottom: 6,
+    lineHeight: 12,
+    // Reserve room for exactly two lines of label so every card lines up
+    // regardless of whether the label wraps (e.g. "TOTAL DEBIT (-)" wraps
+    // while "TOTAL TRIPS" doesn't).
+    minHeight: 26,
+  },
+  metricValue: {
+    fontFamily: monoFont,
+    fontSize: 14,
+    fontWeight: "900",
+    letterSpacing: -0.2,
+    // Pin the value to the bottom of the card so all three cells share
+    // the same baseline.
+    marginTop: "auto",
+  },
+  section: {
+    paddingHorizontal: spacing.lg,
+    paddingTop: spacing.xl,
+  },
+  sectionHeaderRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    marginBottom: spacing.md,
+  },
+  sectionTitle: {
+    color: colors.onSurface,
+    fontSize: 16,
+    fontWeight: "800",
+    marginBottom: spacing.md,
+  },
+  link: {
+    color: colors.brandPrimary,
+    fontSize: 13,
+    fontWeight: "700",
+  },
+  sectionSubtle: {
+    color: colors.muted,
+    fontSize: 12,
+    fontWeight: "700",
+  },
+  supBalRow: {
+    gap: spacing.md,
+    paddingRight: spacing.lg,
+  },
+  supBalCard: {
+    width: 260,
+    padding: spacing.md,
+    borderRadius: radius.lg,
+    backgroundColor: colors.surface,
+    borderWidth: 1,
+    borderColor: colors.border,
+    gap: 8,
+  },
+  supBalCardHealthy: {
+    borderColor: colors.brandTertiary,
+    backgroundColor: colors.brandTertiary,
+  },
+  supBalCardMuted: {
+    backgroundColor: colors.surfaceSecondary,
+  },
+  supBalCardDanger: {
+    borderColor: colors.danger,
+    backgroundColor: "#FEE2E2",
+  },
+  supBalHeader: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 10,
+  },
+  supBalAvatar: {
+    width: 36,
+    height: 36,
+    borderRadius: 18,
+    backgroundColor: colors.surface,
+    alignItems: "center",
+    justifyContent: "center",
+    borderWidth: 1,
+    borderColor: colors.border,
+  },
+  supBalAvatarText: {
+    fontWeight: "900",
+    color: colors.brandPrimary,
+    fontSize: 15,
+  },
+  supBalName: {
+    fontSize: 15,
+    fontWeight: "900",
+    color: colors.onSurface,
+  },
+  supBalRole: {
+    fontSize: 11,
+    fontWeight: "700",
+    color: colors.muted,
+    letterSpacing: 0.4,
+    textTransform: "uppercase",
+  },
+  supBalBigLabel: {
+    fontSize: 11,
+    fontWeight: "700",
+    color: colors.muted,
+    letterSpacing: 0.4,
+    textTransform: "uppercase",
+    marginTop: 4,
+  },
+  supBalBigAmt: {
+    fontSize: 20,
+    fontWeight: "700",
+    color: colors.brandPrimary,
+    fontVariant: ["tabular-nums"],
+  },
+  supBalGrid: {
+    flexDirection: "row",
+    flexWrap: "wrap",
+    marginTop: 8,
+  },
+  supBalCell: {
+    width: "50%",
+    paddingVertical: 4,
+  },
+  supBalCellLbl: {
+    fontSize: 10,
+    fontWeight: "700",
+    color: colors.muted,
+    letterSpacing: 0.3,
+    textTransform: "uppercase",
+  },
+  supBalCellVal: {
+    fontSize: 14,
+    fontWeight: "800",
+    color: colors.onSurface,
+    fontVariant: ["tabular-nums"],
+    marginTop: 2,
+  },
+  supBalCta: {
+    marginTop: 6,
+    fontSize: 12,
+    fontWeight: "700",
+    color: colors.brandPrimary,
+  },
+  actionsGrid: {
+    flexDirection: "row",
+    flexWrap: "wrap",
+    // Fixed 3-column layout via `space-around` + 28% tile width.
+    // With 6 tiles this yields a clean 3 × 2 matrix on every phone.
+    justifyContent: "space-around",
+    rowGap: spacing.md,
+  },
+  actionTile: {
+    // White bordered card — matches the latest reference. Each card
+    // is a self-contained panel with a subtle border, a solid coloured
+    // icon square anchored top-centre, and a centred label below.
+    width: "30%",
+    backgroundColor: colors.surface,
+    borderColor: colors.border,
+    borderWidth: 1,
+    borderRadius: radius.md,
+    paddingVertical: spacing.lg,
+    paddingHorizontal: spacing.sm,
+    alignItems: "center",
+    gap: 10,
+  },
+  tileBadge: {
+    position: "absolute",
+    top: 6,
+    right: 6,
+    minWidth: 20,
+    height: 20,
+    paddingHorizontal: 5,
+    borderRadius: 10,
+    backgroundColor: "#DC2626",
+    alignItems: "center",
+    justifyContent: "center",
+    borderWidth: 2,
+    borderColor: colors.surface,
+  },
+  tileBadgeText: {
+    color: "#FFFFFF",
+    fontSize: 10,
+    fontWeight: "900",
+    lineHeight: 12,
+  },
+  actionIcon: {
+    // Solid colour square with a white icon glyph inside — replaces
+    // the earlier pastel background variant. Compact 46 × 46 so three
+    // cards fit comfortably in a row on every Android device.
+    width: 46,
+    height: 46,
+    borderRadius: 12,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  actionTileDisabled: {
+    opacity: 0.55,
+    backgroundColor: colors.surfaceSecondary,
+  },
+  actionLabelDisabled: {
+    color: colors.muted,
+  },
+  actionIconWrap: {
+    display: "none" as any,
+  },
+  actionIconText: {
+    display: "none" as any,
+  },
+  // Supervisor-only "MY WALLET" card that sits above the supervisor's
+  // Quick Actions on the Home tab. Light-blue pastel background with
+  // a white circular wallet badge — matches the client's mock.
+  walletCard: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: spacing.md,
+    backgroundColor: "#EFF6FF",
+    borderColor: "#DBEAFE",
+    borderWidth: 1,
+    borderRadius: 18,
+    paddingVertical: spacing.md,
+    paddingHorizontal: spacing.md,
+  },
+  walletBadge: {
+    width: 52,
+    height: 52,
+    borderRadius: 26,
+    backgroundColor: "#FFFFFF",
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  walletLabel: {
+    color: "#2563EB",
+    fontSize: 12,
+    fontWeight: "800",
+    letterSpacing: 0.8,
+    textTransform: "uppercase",
+  },
+  walletValue: {
+    color: "#1D4ED8",
+    fontSize: 20,
+    fontWeight: "700",
+    marginTop: 2,
+    fontVariant: ["tabular-nums"],
+  },
+  walletHint: {
+    color: "#3B82F6",
+    fontSize: 13,
+    fontWeight: "600",
+    marginTop: 2,
+  },
+  // Legacy supervisor advance card — kept for reference but no longer
+  // referenced by the JSX; the new walletCard/walletBadge/... styles
+  // above have replaced it.
+  supAdvanceCard: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: spacing.md,
+    backgroundColor: colors.surface,
+    borderColor: colors.border,
+    borderWidth: 1,
+    borderRadius: radius.md,
+    paddingVertical: spacing.md,
+    paddingHorizontal: spacing.md,
+  },
+  supAdvanceIcon: {
+    width: 40,
+    height: 40,
+    borderRadius: 10,
+    backgroundColor: "#14B8A6",
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  supAdvanceLabel: {
+    color: colors.muted,
+    fontSize: 12,
+    fontWeight: "600",
+  },
+  supAdvanceValue: {
+    color: colors.onSurface,
+    fontSize: 20,
+    fontWeight: "700",
+    marginTop: 2,
+  },
+  actionLabel: {
+    color: colors.onSurface,
+    fontSize: 13,
+    fontWeight: "700",
+    textAlign: "center",
+    letterSpacing: 0.1,
+    lineHeight: 16,
+  },
+  customerRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: spacing.md,
+    backgroundColor: colors.surface,
+    borderColor: colors.border,
+    borderWidth: 1,
+    borderRadius: radius.md,
+    padding: spacing.lg,
+    marginBottom: spacing.sm,
+  },
+  customerCard: {
+    backgroundColor: colors.surface,
+    borderColor: colors.border,
+    borderWidth: 1,
+    borderRadius: radius.md,
+    padding: spacing.lg,
+    marginBottom: spacing.sm,
+  },
+  customerCardTop: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: spacing.md,
+  },
+  customerCardBottom: {
+    marginTop: spacing.md,
+    flexDirection: "row",
+    alignItems: "center",
+    gap: spacing.sm,
+  },
+  custAvatar: {
+    width: 44,
+    height: 44,
+    borderRadius: 22,
+    backgroundColor: colors.brand,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  custAvatarText: { color: "#FFFFFF", fontWeight: "800", fontSize: 18 },
+  phoneLink: {
+    fontSize: 12,
+    color: colors.brandPrimary,
+    fontWeight: "700",
+    marginTop: 2,
+  },
+  tripBadge: {
+    flexDirection: "row",
+    alignItems: "baseline",
+    gap: 4,
+    paddingHorizontal: spacing.md,
+    paddingVertical: 8,
+    borderRadius: radius.pill,
+    borderWidth: 1,
+    borderColor: colors.brandSecondary,
+    backgroundColor: colors.brandTertiary,
+  },
+  tripBadgeValue: {
+    fontFamily: monoFont,
+    fontSize: 14,
+    fontWeight: "800",
+    color: colors.brand,
+  },
+  tripBadgeLabel: {
+    fontSize: 11,
+    color: colors.brand,
+    fontWeight: "700",
+  },
+  balancePill: {
+    flex: 1,
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    paddingHorizontal: spacing.md,
+    paddingVertical: 8,
+    borderRadius: radius.pill,
+  },
+  balanceLabel: {
+    fontSize: 11,
+    fontWeight: "800",
+    textTransform: "uppercase",
+    letterSpacing: 0.5,
+  },
+  balanceValue: {
+    fontFamily: monoFont,
+    fontSize: 14,
+    fontWeight: "800",
+  },
+  customerName: { fontSize: 15, fontWeight: "700", color: colors.onSurface },
+  customerSub: { fontSize: 12, color: colors.muted, marginTop: 2 },
+  customerAmt: {
+    fontFamily: monoFont,
+    fontSize: 15,
+    fontWeight: "800",
+    marginBottom: 4,
+  },
+  emptyTitle: {
+    fontSize: 15,
+    fontWeight: "700",
+    color: colors.onSurface,
+    marginBottom: spacing.xs,
+  },
+  emptyText: { color: colors.muted, fontSize: 13, marginBottom: spacing.md },
+  emptyCta: {
+    alignSelf: "flex-start",
+    backgroundColor: colors.brand,
+    paddingHorizontal: spacing.lg,
+    paddingVertical: 10,
+    borderRadius: radius.md,
+  },
+  emptyCtaText: { color: "#fff", fontWeight: "700" },
+  manageRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: spacing.md,
+    backgroundColor: colors.surface,
+    borderColor: colors.border,
+    borderWidth: 1,
+    borderRadius: radius.md,
+    padding: spacing.md,
+    marginBottom: spacing.sm,
+  },
+  manageIcon: {
+    width: 36,
+    height: 36,
+    borderRadius: 10,
+    backgroundColor: colors.brandTertiary,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  manageIconText: { color: colors.brand, fontSize: 18, fontWeight: "800" },
+  manageLabel: { fontSize: 14, fontWeight: "700", color: colors.onSurface },
+  manageHint: { fontSize: 12, color: colors.muted, marginTop: 2 },
+  tripRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    backgroundColor: colors.surface,
+    borderColor: colors.border,
+    borderWidth: 1,
+    borderRadius: radius.md,
+    padding: spacing.md,
+    marginBottom: spacing.sm,
+    gap: spacing.sm,
+  },
+  tripTopRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: spacing.sm,
+  },
+  tripCust: {
+    flex: 1,
+    fontSize: 14,
+    fontWeight: "800",
+    color: colors.onSurface,
+  },
+  tripAmt: {
+    fontSize: 14,
+    fontWeight: "900",
+    color: colors.brandPrimary,
+    fontFamily: monoFont,
+  },
+  tripMeta: {
+    fontSize: 11,
+    color: colors.muted,
+    fontWeight: "600",
+    marginTop: 3,
+  },
+  payIcon: {
+    width: 32,
+    height: 32,
+    borderRadius: 16,
+    backgroundColor: colors.successBg,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  followTitleWrap: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 6,
+  },
+  followCount: {
+    backgroundColor: "#FEF3C7",
+    borderColor: "#FDE68A",
+    borderWidth: 1,
+    paddingHorizontal: 8,
+    paddingVertical: 1,
+    borderRadius: radius.pill,
+    marginLeft: 2,
+  },
+  followCountText: {
+    color: "#92400E",
+    fontSize: 11,
+    fontWeight: "900",
+  },
+  followRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    backgroundColor: "#FFFBEB",
+    borderColor: "#FDE68A",
+    borderWidth: 1,
+    borderRadius: radius.md,
+    padding: spacing.md,
+    marginBottom: spacing.sm,
+    gap: spacing.sm,
+  },
+  followBell: {
+    width: 32,
+    height: 32,
+    borderRadius: 16,
+    backgroundColor: "#FEF3C7",
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  followBalanceCol: {
+    alignItems: "flex-end",
+  },
+  followBalance: {
+    fontFamily: monoFont,
+    fontSize: 13,
+    fontWeight: "900",
+  },
+  followBalanceLabel: {
+    fontSize: 10,
+    color: colors.muted,
+    fontWeight: "700",
+    letterSpacing: 0.4,
+    textTransform: "uppercase",
+    marginTop: 2,
+  },
+  // ── Driver quick-action bottom sheet ──
+  dsheetBackdrop: {
+    flex: 1,
+    backgroundColor: "rgba(15,23,42,0.5)",
+    justifyContent: "flex-end",
+    // Web: pin the modal backdrop above sticky headers.
+    ...(Platform.OS === "web"
+      ? ({
+          position: "fixed",
+          top: 0,
+          left: 0,
+          right: 0,
+          bottom: 0,
+          zIndex: 999,
+        } as any)
+      : {}),
+  },
+  dsheet: {
+    backgroundColor: colors.surface,
+    borderTopLeftRadius: 24,
+    borderTopRightRadius: 24,
+    paddingHorizontal: spacing.lg,
+    paddingTop: spacing.sm,
+  },
+  dsheetGrabber: {
+    alignSelf: "center",
+    width: 40,
+    height: 4,
+    borderRadius: 2,
+    backgroundColor: colors.border,
+    marginBottom: spacing.md,
+  },
+  dsheetTitle: {
+    fontSize: 20,
+    fontWeight: "900",
+    color: colors.onSurface,
+    textAlign: "center",
+    letterSpacing: -0.3,
+  },
+  dsheetSubtitle: {
+    fontSize: 13,
+    color: colors.muted,
+    textAlign: "center",
+    marginTop: 4,
+  },
+  // Options match the shared ActionSheet style (same as "Give Advance
+  // To"): big light-blue rounded buttons with an emoji on the left and
+  // a bold navy label.
+  dsheetOption: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: spacing.md,
+    borderWidth: 1,
+    borderColor: colors.brandSecondary,
+    borderRadius: radius.md,
+    paddingVertical: 8,
+    minHeight: 40,
+    paddingHorizontal: spacing.lg,
+    marginBottom: spacing.sm,
+    backgroundColor: colors.brandTertiary,
+  },
+  dsheetOptionEmoji: {
+    fontSize: 18,
+    width: 24,
+    textAlign: "center",
+  },
+  dsheetOptionLabel: {
+    flex: 1,
+    fontSize: 16,
+    fontWeight: "800",
+    color: colors.brand,
+  },
+  dsheetCancel: {
+    marginTop: spacing.xs,
+    paddingVertical: 8,
+    minHeight: 40,
+    alignItems: "center",
+    borderRadius: radius.md,
+    backgroundColor: colors.surfaceTertiary,
+  },
+  dsheetCancelText: {
+    color: colors.onSurfaceSecondary,
+    fontWeight: "700",
+    fontSize: 15,
+  },
+
+});

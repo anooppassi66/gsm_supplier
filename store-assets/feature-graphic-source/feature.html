@@ -1,0 +1,102 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<style>
+  @font-face { font-family: "Inter"; src: url("Inter-Medium.ttf"); font-weight: 500; }
+  @font-face { font-family: "Inter"; src: url("Inter-SemiBold.ttf"); font-weight: 600; }
+  @font-face { font-family: "Inter"; src: url("Inter-Bold.ttf"); font-weight: 700; }
+  @font-face { font-family: "MDI"; src: url("MaterialDesignIcons.ttf"); }
+
+  :root {
+    --navy: #0F2A52;
+    --navy-2: #1A365D;
+    --navy-deep: #0A1F3F;
+    --gold: #F5B40F;
+    --gold-2: #FFC93C;
+  }
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  html, body { width: 1024px; height: 500px; overflow: hidden; background: var(--navy); }
+
+  .canvas {
+    position: relative; width: 1024px; height: 500px; overflow: hidden;
+    font-family: "Inter", sans-serif; color: #fff;
+    background:
+      radial-gradient(ellipse 620px 420px at 10% 0%, #1F4478 0%, rgba(31,68,120,0) 70%),
+      linear-gradient(135deg, var(--navy-2) 0%, var(--navy) 55%, var(--navy-deep) 100%);
+  }
+
+  /* Faint road-line texture on the navy side */
+  .lines {
+    position: absolute; inset: 0;
+    background: repeating-linear-gradient(-28deg, rgba(255,255,255,0.025) 0 2px, transparent 2px 26px);
+  }
+
+  /* ---- Photo panel (right), diagonal left edge ---- */
+  .photo {
+    position: absolute; top: 0; right: 0; bottom: 0; width: 560px;
+    clip-path: polygon(118px 0, 100% 0, 100% 100%, 0 100%);
+    background: url("scene.png") no-repeat;
+    background-size: auto 500px;          /* 889 × 500 */
+    background-position: right -34px center;
+  }
+  /* blend the photo into the navy at its left edge */
+  .photo::after {
+    content: ""; position: absolute; inset: 0;
+    background: linear-gradient(90deg, rgba(15,42,82,0.55) 0%, rgba(15,42,82,0) 34%),
+                linear-gradient(0deg, rgba(10,31,63,0.35) 0%, rgba(10,31,63,0) 30%);
+  }
+
+  /* ---- Copy (left) ---- */
+  .copy { position: absolute; left: 60px; top: 116px; width: 470px; }
+  .eyebrow {
+    display: flex; align-items: center; gap: 12px;
+    font-weight: 600; font-size: 14px; letter-spacing: 2.6px; color: var(--gold-2);
+  }
+  .eyebrow::before { content: ""; width: 34px; height: 3px; border-radius: 2px; background: var(--gold); }
+  .word {
+    margin-top: 14px; font-weight: 700; font-size: 78px; line-height: 0.95;
+    letter-spacing: -2.5px; font-style: italic;
+    text-shadow: 0 6px 24px rgba(0,0,0,0.25);
+  }
+  .word .m { color: var(--gold); }
+  .pitch {
+    margin-top: 18px; font-weight: 500; font-size: 21px; line-height: 1.38;
+    color: rgba(255,255,255,0.88); width: 440px;
+  }
+  .pitch b { color: #fff; font-weight: 700; }
+  .chips { margin-top: 26px; display: flex; flex-wrap: nowrap; gap: 8px; }
+  .chip {
+    display: flex; align-items: center; gap: 8px;
+    padding: 8px 13px 8px 10px; border-radius: 999px;
+    background: rgba(255,255,255,0.09); border: 1px solid rgba(255,255,255,0.16);
+    font-weight: 600; font-size: 14px; color: #fff; white-space: nowrap;
+  }
+  .chip i { font-family: "MDI"; font-style: normal; font-size: 18px; line-height: 1; color: var(--gold-2); }
+</style>
+</head>
+<body>
+<div class="canvas">
+  <div class="lines"></div>
+
+  <div class="photo"></div>
+  <!-- diagonal accent: gold band + thin white line on the photo's left edge -->
+  <svg width="1024" height="500" style="position:absolute;inset:0" viewBox="0 0 1024 500">
+    <polygon points="464,500 582,0 600,0 482,500" fill="#F5B40F"/>
+    <polygon points="492,500 610,0 616,0 498,500" fill="rgba(255,255,255,0.85)"/>
+  </svg>
+
+  <div class="copy">
+    <div class="eyebrow">CONSTRUCTION MATERIALS MANAGEMENT</div>
+    <div class="word">Load<span class="m">Master</span></div>
+    <div class="pitch">Trips, payments, <b>GST bills</b> &amp; drivers —<br>your whole load business in one app.</div>
+    <div class="chips">
+      <div class="chip"><i>&#xF0C67;</i>Trips</div>
+      <div class="chip"><i>&#xF0116;</i>Payments</div>
+      <div class="chip"><i>&#xF19DC;</i>GST Bills</div>
+      <div class="chip"><i>&#xF04D4;</i>Drivers</div>
+    </div>
+  </div>
+</div>
+</body>
+</html>

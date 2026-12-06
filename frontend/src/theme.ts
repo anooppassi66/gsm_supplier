@@ -1,0 +1,118 @@
+export const colors = {
+  surface: "#FFFFFF",
+  onSurface: "#0F172A",
+  surfaceSecondary: "#F8FAFC",
+  onSurfaceSecondary: "#334155",
+  surfaceTertiary: "#F1F5F9",
+  onSurfaceTertiary: "#475569",
+  surfaceInverse: "#0F172A",
+  onSurfaceInverse: "#FFFFFF",
+  brand: "#1A365D",
+  onBrand: "#FFFFFF",
+  brandPrimary: "#2563EB",
+  onBrandPrimary: "#FFFFFF",
+  brandSecondary: "#DBEAFE",
+  onBrandSecondary: "#1E3A8A",
+  brandTertiary: "#EFF6FF",
+  onBrandTertiary: "#1D4ED8",
+  success: "#16A34A",
+  successBg: "#DCFCE7",
+  onSuccess: "#FFFFFF",
+  /** Readable text on successBg / warningBg chips. */
+  successStrong: "#15803D",
+  warning: "#EAB308",
+  warningBg: "#FEF9C3",
+  warningStrong: "#B45309",
+  onWarning: "#FFFFFF",
+  error: "#DC2626",
+  errorBg: "#FEE2E2",
+  onError: "#FFFFFF",
+  // `danger` is an alias for `error` — some screens historically use
+  // `colors.danger` for red/destructive UI (Clear day, delete confirm,
+  // negative amounts). Keeping the alias avoids `undefined` fallbacks.
+  danger: "#DC2626",
+  dangerBg: "#FEE2E2",
+  info: "#0EA5E9",
+  onInfo: "#FFFFFF",
+  border: "#E2E8F0",
+  // Input borders are one step darker than card borders so fields stay
+  // visible outdoors in sunlight (design review, Oct 2026).
+  inputBorder: "#CBD5E1",
+  borderStrong: "#94A3B8",
+  divider: "#F1F5F9",
+  muted: "#64748B",
+} as const;
+
+export const spacing = {
+  xs: 4,
+  sm: 8,
+  md: 12,
+  lg: 16,
+  xl: 24,
+  "2xl": 32,
+  "3xl": 48,
+} as const;
+
+export const radius = {
+  sm: 6,
+  md: 12,
+  lg: 20,
+  pill: 999,
+} as const;
+
+export const fontSize = {
+  sm: 12,
+  base: 14,
+  lg: 16,
+  xl: 20,
+  "2xl": 24,
+  "3xl": 30,
+} as const;
+
+/**
+ * Single app-wide font family — Inter. Four weights are bundled via
+ * expo-font and applied automatically by src/AppText.tsx based on each
+ * style's fontWeight (400/500/600/700+). Never set fontFamily directly.
+ */
+export const font = {
+  regular: "Inter-Regular",
+  medium: "Inter-Medium",
+  semibold: "Inter-SemiBold",
+  bold: "Inter-Bold",
+} as const;
+
+/**
+ * The fixed type scale — the only sizes to use anywhere in the app.
+ * (Accounting-app compact scale: page title 18, hero amount 26,
+ * body 13, meta 11.)
+ */
+export const type = {
+  appName: { fontSize: 17, fontWeight: "600" as const },
+  pageTitle: { fontSize: 18, fontWeight: "700" as const },
+  sectionHead: { fontSize: 11, fontWeight: "700" as const, letterSpacing: 0.6 },
+  cardTitle: { fontSize: 15, fontWeight: "600" as const },
+  heroAmount: { fontSize: 26, fontWeight: "700" as const },
+  statAmount: { fontSize: 16, fontWeight: "700" as const },
+  body: { fontSize: 13, fontWeight: "400" as const },
+  meta: { fontSize: 11, fontWeight: "400" as const },
+  button: { fontSize: 14, fontWeight: "600" as const },
+  input: { fontSize: 16, fontWeight: "500" as const },
+  tabLabel: { fontSize: 11, fontWeight: "500" as const },
+  fieldLabel: { fontSize: 13, fontWeight: "500" as const },
+} as const;
+
+// Monospace stack for tabular numerics — DEPRECATED: kept as an alias of
+// the app font so legacy `fontFamily: monoFont` styles resolve to Inter
+// (AppText re-maps the actual weight). Inter's figures are tabular by
+// default, so amounts still align column-perfect without a second family.
+export const monoFont = "Inter";
+
+// Digital / dot-matrix style stack — DEPRECATED for the same reason:
+// Bill form fields now use Inter like the rest of the app. The printed
+// PDF bills still embed their own dot-matrix fonts (offline base64), so
+// the paper output is unaffected.
+export const digitalFont = "Inter";
+
+export function useTheme() {
+  return { colors, spacing, radius, fontSize };
+}

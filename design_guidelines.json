@@ -1,0 +1,114 @@
+{
+  "app_name": "Load Master",
+  "personality": "1 iOS-Native Clean",
+  "personality_one_liner": "A high-trust, offline-first ledger focused on extreme clarity, large touch targets, and legibility for Bharat users.",
+  "color": {
+    "surface": "#FFFFFF",
+    "onSurface": "#111827",
+    "surfaceSecondary": "#F3F4F6",
+    "onSurfaceSecondary": "#374151",
+    "surfaceTertiary": "#E5E7EB",
+    "onSurfaceTertiary": "#4B5563",
+    "surfaceInverse": "#1F2937",
+    "onSurfaceInverse": "#F9FAFB",
+    "brand": "#0F172A",
+    "brandPrimary": "#0F172A",
+    "onBrandPrimary": "#FFFFFF",
+    "brandSecondary": "#1E293B",
+    "onBrandSecondary": "#FFFFFF",
+    "brandTertiary": "#DBEAFE",
+    "onBrandTertiary": "#1E3A8A",
+    "success": "#16A34A",
+    "onSuccess": "#FFFFFF",
+    "warning": "#D97706",
+    "onWarning": "#FFFFFF",
+    "error": "#DC2626",
+    "onError": "#FFFFFF",
+    "info": "#3B82F6",
+    "onInfo": "#FFFFFF",
+    "border": "#E5E7EB",
+    "borderStrong": "#D1D5DB",
+    "divider": "#F3F4F6",
+    "muted": "#6B7280",
+    "onBrand": "#FFFFFF"
+  },
+  "typography": {
+    "displayFontFamily": "Plus Jakarta Sans",
+    "textFontFamily": "Plus Jakarta Sans",
+    "scale": {
+      "sm": 12,
+      "base": 14,
+      "lg": 16,
+      "xl": 20,
+      "2xl": 24
+    }
+  },
+  "spacing": {
+    "rule": "Generous touch targets (min 48pt) for low-end Android users. Avoid dense layouts.",
+    "xs": 4,
+    "sm": 8,
+    "md": 12,
+    "lg": 16,
+    "xl": 24,
+    "2xl": 32,
+    "3xl": 48
+  },
+  "radius_tokens": {
+    "sm": 6,
+    "md": 12,
+    "lg": 20,
+    "pill": 999
+  },
+  "shadow_tier": 1,
+  "navigation": "bottom_tabs",
+  "icon_set": "Ionicons",
+  "glassmorphism": {
+    "enabled": false,
+    "do's": [],
+    "dont's": [
+      "Avoid glassmorphism completely. Solid surfaces ensure high readability and performance on low-end Android devices."
+    ]
+  },
+  "platform_libraries": {
+    "glass": {
+      "ios": "expo-glass-effect",
+      "android": "expo-blur",
+      "low_end_android_fallback": "solid surfaceSecondary"
+    },
+    "image": "expo-image",
+    "blur": "expo-blur",
+    "bottom_sheet": "@gorhom/bottom-sheet",
+    "animation": "react-native-reanimated",
+    "gesture": "react-native-gesture-handler"
+  },
+  "screens": [
+    {
+      "name": "Language Selection (First Run)",
+      "purpose": "Force the user to select a language immediately upon first install to eliminate cognitive load.",
+      "states": {
+        "loading": "Centered spinner",
+        "empty": "N/A",
+        "error": "N/A"
+      },
+      "layout": "Full-screen white background. Brand Logo at the top. Two large touchable cards vertically stacked: 'English' and 'తెలుగు (Telugu)'. A 'Continue' button pinned to the bottom."
+    },
+    {
+      "name": "Login",
+      "purpose": "Secure entry via Phone + PIN with a fallback language toggle.",
+      "states": {
+        "loading": "Disables button, shows inline spinner",
+        "empty": "N/A",
+        "error": "Red inline text below the input fields"
+      },
+      "layout": "Navy header band with Logo. Top right corner contains a clearly visible 'Aa/అ' icon. White card containing 'Welcome Back', Phone Field, PIN field, and primary Login CTA."
+    }
+  ],
+  "images": {},
+  "instructions_to_main_agent": [
+    "RECOMMENDATION 1: WHERE TO PLACE THE SELECTOR: For Bharat users (age 30-55, low-tech), DO NOT rely solely on the Login screen or Settings. The best practice (used by Khatabook/Flipkart) is a FIRST-RUN LANGUAGE SCREEN. When the app opens for the very first time, show a dedicated screen asking them to choose 'English' or 'తెలుగు'.",
+    "RECOMMENDATION 2: LOGIN SCREEN PLACEMENT: If they want to change it later on the Login screen, place an 'Aa / అ' or Globe icon at the TOP-RIGHT of the navy header. Do NOT place it below the Login button (it creates clutter in the primary action zone). Inside the app, place the option in the Settings tab.",
+    "RECOMMENDATION 3: WHAT THE SELECTOR SHOULD LOOK LIKE: Never use a dropdown menu. Dropdowns are hard to tap on low-end Androids. When the top-right icon is tapped, open a BOTTOM SHEET (half-screen modal). Inside the sheet, show a list with large touch targets (Radio buttons) for 'English' and 'తెలుగు'. Always use the native script (తెలుగు).",
+    "RECOMMENDATION 4: ROLLOUT & PERSISTENCE: Save the user's choice locally (using AsyncStorage) so it persists across sessions. To implement this app-wide (Login, PIN, OTP, Ledger, Errors), an i18n framework (like i18next) MUST be integrated first. Every string in the app needs to be extracted into English and Telugu JSON dictionaries. This is a structural change, not just a UI overlay.",
+    "DESIGN NOTE: While the current app uses a 'green' login button, standardizing on the brand's 'Navy' for primary buttons (or using the 'success' color strictly for the login button) will unify the UI and make it look more premium (iOS-Native Clean personality)."
+  ]
+}

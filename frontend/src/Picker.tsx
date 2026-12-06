@@ -1,0 +1,384 @@
+import { useLoadingPopup } from "./globalLoading";
+import React, { useEffect, useMemo, useState } from "react";
+import {
+  FlatList,
+  Pressable,
+  StyleSheet,
+  View,
+} from "react-native";
+import { Modal } from "./AppModal";
+import { AppText as Text, AppTextInput as TextInput } from "./AppText";
+import { useSafeAreaInsets } from "./safeArea";
+import { colors, radius, spacing } from "./theme";
+
+export type PickerOption = {
+  id: string;
+  label: string;
+  hint?: string;
+};
+
+export type PickerHeaderAction = {
+  label: string;
+  hint?: string;
+  icon?: React.ReactNode;
+  onPress: () => void | Promise<void>;
+  loading?: boolean;
+  testID?: string;
+};
+
+export function PickerModal({
+  visible,
+  onClose,
+  title,
+  options,
+  onSelect,
+  emptyText,
+  onAddNew,
+  onCreateFromQuery,
+  onRemoveOption,
+  headerAction,
+  testID,
+  selectedId,
+}: {
+  visible: boolean;
+  onClose: () => void;
+  title: string;
+  options: PickerOption[];
+  onSelect: (id: string) => void;
+  emptyText?: string;
+  onAddNew?: () => void;
+  /** When provided and the search text doesn't exactly match any option,
+   *  the list shows a "+ Add "<text>"" row that calls this with the typed
+   *  text (quick-create, e.g. a new vehicle number typed inline). */
+  onCreateFromQuery?: (text: string) => void | Promise<void>;
+  /** When provided, each option row shows a small ✕ that calls this
+   *  with the option's id — used for "remove from recent" lists like
+   *  saved site locations. Rows whose id starts with "__" (action
+   *  placeholders) never show the remove affordance. */
+  onRemoveOption?: (id: string) => void;
+  headerAction?: PickerHeaderAction;
+  testID?: string;
+  /** Option id to mark with a ✓ (the current choice). */
+  selectedId?: string | null;
+}) {
+  const insets = useSafeAreaInsets();
+  useLoadingPopup(headerAction?.loading, "Getting location...");
+  const [q, setQ] = useState("");
+  // Fresh search every time the picker opens.
+  useEffect(() => {
+    if (visible) setQ("");
+  }, [visible]);
+  const filtered = useMemo(() => {
+    const s = q.trim().toLowerCase();
+    if (!s) return options;
+    return options.filter((o) => o.label.toLowerCase().includes(s));
+  }, [q, options]);
+  const createText = q.trim();
+  // Quick-create row (client request, Oct 2026): when the typed search
+  // text doesn't exactly match any option, offer "+ Add "<text>"" at the
+  // top of the list — used by Add Trip to save a new vehicle inline.
+  const showCreate =
+    !!onCreateFromQuery &&
+    createText.length > 0 &&
+    !options.some(
+      (o) => o.label.trim().toLowerCase() === createText.toLowerCase(),
+    );
+  const rows: PickerOption[] = showCreate
+    ? [{ id: "__create__", label: `+ Add "${createText}"` }, ...filtered]
+    : filtered;
+
+  return (
+    <Modal
+      avoidKeyboard
+        statusBarTranslucent
+        navigationBarTranslucent
+      visible={visible}
+      animationType="slide"
+      transparent
+      onRequestClose={onClose}
+    >
+      <Pressable style={styles.backdrop} onPress={onClose} />
+      <View
+        style={[
+          styles.sheet,
+          {
+            paddingBottom: Math.max(spacing.lg, insets.bottom + spacing.sm),
+          },
+        ]}
+        testID={testID}
+      >
+        <View style={styles.grabber} />
+        <View style={styles.headerRow}>
+          <Text style={styles.title}>{title}</Text>
+          <Pressable onPress={onClose} testID="picker-close">
+            <Text style={styles.close}>✕</Text>
+          </Pressable>
+        </View>
+        <TextInput
+          value={q}
+          onChangeText={setQ}
+          placeholder="Search"
+          placeholderTextColor={colors.muted}
+          style={styles.search}
+          testID="picker-search"
+        />
+        {headerAction ? (
+          <Pressable
+            testID={headerAction.testID || "picker-header-action"}
+            onPress={async () => {
+              await headerAction.onPress();
+            }}
+            disabled={headerAction.loading}
+            style={({ pressed }) => [
+              styles.headerAction,
+              pressed && { opacity: 0.85 },
+              headerAction.loading && { opacity: 0.6 },
+            ]}
+          >
+            {headerAction.icon ? (
+              <View style={styles.headerActionIcon}>{headerAction.icon}</View>
+            ) : null}
+            <View style={{ flex: 1 }}>
+              <Text style={styles.headerActionLabel}>
+                {headerAction.label}
+              </Text>
+              {headerAction.hint ? (
+                <Text style={styles.headerActionHint}>{headerAction.hint}</Text>
+              ) : null}
+            </View>
+          </Pressable>
+        ) : null}
+        <FlatList
+          data={rows}
+          keyExtractor={(i) => i.id}
+          keyboardShouldPersistTaps="handled"
+          contentContainerStyle={{ paddingBottom: spacing.xl }}
+          ListEmptyComponent={
+            <View style={{ padding: spacing.lg, alignItems: "center" }}>
+              <Text style={{ color: colors.muted }}>
+                {emptyText || "Nothing here yet"}
+              </Text>
+            </View>
+          }
+          renderItem={({ item }) => (
+            <Pressable
+              testID={
+                item.id === "__create__"
+                  ? "picker-create-from-query"
+                  : `picker-option-${item.id}`
+              }
+              accessible
+              accessibilityRole="button"
+              accessibilityLabel={item.label}
+              onPress={() => {
+                if (item.id === "__create__") {
+                  const text = createText;
+                  onClose();
+                  void onCreateFromQuery?.(text);
+                  return;
+                }
+                onSelect(item.id);
+                onClose();
+              }}
+              style={({ pressed }) => [
+                item.id === "__create__" ? styles.createItem : styles.item,
+                pressed && { opacity: 0.85 },
+              ]}
+            >
+              <View style={{ flex: 1, pointerEvents: "none" }}>
+                <Text
+                  testID={`picker-option-label-${item.id}`}
+                  style={
+                    item.id === "__create__"
+                      ? styles.createItemLabel
+                      : styles.itemLabel
+                  }
+                >
+                  {item.label}
+                </Text>
+                {item.hint ? (
+                  <Text style={styles.itemHint}>{item.hint}</Text>
+                ) : null}
+              </View>
+              {selectedId != null && item.id === selectedId ? (
+                <Text
+                  testID={`picker-selected-${item.id}`}
+                  style={styles.itemTick}
+                >
+                  ✓
+                </Text>
+              ) : null}
+              {onRemoveOption && !item.id.startsWith("__") ? (
+                <Pressable
+                  testID={`picker-remove-${item.id}`}
+                  onPress={(e) => {
+                    e.stopPropagation?.();
+                    onRemoveOption(item.id);
+                  }}
+                  hitSlop={10}
+                  style={styles.itemRemove}
+                >
+                  <Text style={styles.itemRemoveText}>✕</Text>
+                </Pressable>
+              ) : null}
+            </Pressable>
+          )}
+        />
+        {onAddNew ? (
+          <Pressable
+            testID="picker-add-new"
+            onPress={() => {
+              onClose();
+              onAddNew();
+            }}
+            style={styles.addNew}
+          >
+            <Text style={styles.addNewText}>
+              {`+ Add New ${title.replace(/^(Select|Pick|Choose)\s+/i, "")}`}
+            </Text>
+          </Pressable>
+        ) : null}
+      </View>
+    </Modal>
+  );
+}
+
+const styles = StyleSheet.create({
+  backdrop: {
+    flex: 1,
+    backgroundColor: "rgba(15,23,42,0.5)",
+  },
+  sheet: {
+    position: "absolute",
+    left: 0,
+    right: 0,
+    bottom: 0,
+    maxHeight: "85%",
+    backgroundColor: colors.surface,
+    borderTopLeftRadius: 24,
+    borderTopRightRadius: 24,
+    paddingHorizontal: spacing.lg,
+    paddingTop: spacing.sm,
+    paddingBottom: spacing.lg,
+  },
+  grabber: {
+    alignSelf: "center",
+    width: 40,
+    height: 4,
+    borderRadius: 2,
+    backgroundColor: colors.border,
+    marginBottom: spacing.sm,
+  },
+  headerRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    marginBottom: spacing.md,
+  },
+  title: { fontSize: 17, fontWeight: "800", color: colors.onSurface },
+  close: { fontSize: 18, color: colors.muted, paddingHorizontal: 6 },
+  search: {
+    backgroundColor: colors.surfaceSecondary,
+    borderColor: colors.border,
+    borderWidth: 1,
+    borderRadius: radius.md,
+    paddingHorizontal: spacing.md,
+    paddingVertical: 14,
+    // Match the shared Field input typography (16px, regular, system
+    // font) so search boxes, dropdowns and text fields read identically.
+    fontSize: 16,
+    marginBottom: spacing.md,
+    color: colors.onSurface,
+  },
+  headerAction: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: spacing.sm,
+    paddingHorizontal: spacing.md,
+    paddingVertical: 12,
+    borderRadius: radius.md,
+    backgroundColor: "#F0FDF4",
+    borderWidth: 1,
+    borderColor: "#86EFAC",
+    marginBottom: spacing.sm + 2,
+  },
+  headerActionIcon: {
+    width: 30,
+    height: 30,
+    borderRadius: 15,
+    backgroundColor: colors.surface,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  headerActionLabel: {
+    fontSize: 14,
+    fontWeight: "800",
+    color: colors.success,
+    letterSpacing: 0.2,
+  },
+  headerActionHint: {
+    fontSize: 11.5,
+    color: colors.onSurfaceSecondary,
+    marginTop: 2,
+  },
+  item: {
+    flexDirection: "row",
+    alignItems: "center",
+    paddingVertical: 14,
+    paddingHorizontal: spacing.md,
+    borderRadius: radius.md,
+    backgroundColor: colors.surfaceSecondary,
+    marginBottom: spacing.xs + 2,
+    borderWidth: 1,
+    borderColor: colors.border,
+  },
+  itemLabel: { fontSize: 15, fontWeight: "600", color: colors.onSurface },
+  itemHint: { fontSize: 12, color: colors.muted, marginTop: 2 },
+  itemTick: {
+    fontSize: 18,
+    fontWeight: "900",
+    color: colors.brandPrimary,
+    marginLeft: spacing.sm,
+  },
+  itemRemove: {
+    width: 28,
+    height: 28,
+    borderRadius: 14,
+    alignItems: "center",
+    justifyContent: "center",
+    backgroundColor: colors.surfaceSecondary,
+    marginLeft: spacing.sm,
+  },
+  itemRemoveText: {
+    fontSize: 12,
+    fontWeight: "800",
+    color: "#B91C1C",
+  },
+  addNew: {
+    marginTop: spacing.sm,
+    paddingVertical: 14,
+    alignItems: "center",
+    borderRadius: radius.md,
+    backgroundColor: colors.brandTertiary,
+    borderWidth: 1,
+    borderColor: colors.brandSecondary,
+  },
+  addNewText: { color: colors.onBrandTertiary, fontWeight: "800" },
+  // Quick-create row shown at the top of the list when the search text
+  // matches nothing (see onCreateFromQuery) — same accent treatment as
+  // the "+ Add New" footer button.
+  createItem: {
+    paddingVertical: 14,
+    paddingHorizontal: spacing.md,
+    borderRadius: radius.md,
+    backgroundColor: colors.brandTertiary,
+    marginBottom: spacing.xs + 2,
+    borderWidth: 1,
+    borderColor: colors.brandSecondary,
+  },
+  createItemLabel: {
+    fontSize: 15,
+    fontWeight: "800",
+    color: colors.onBrandTertiary,
+  },
+});

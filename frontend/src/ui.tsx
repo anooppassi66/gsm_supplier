@@ -1,0 +1,411 @@
+import { useActiveLoading } from "./globalLoading";
+import React, { useState } from "react";
+import Ionicons from "@react-native-vector-icons/ionicons";
+import {
+  Pressable,
+  StyleSheet,
+  TextInputProps,
+  View,
+  ViewProps,
+} from "react-native";
+import { AppText as Text, AppTextInput as TextInput } from "./AppText";
+import { colors, monoFont, radius, spacing } from "./theme";
+
+type ButtonProps = {
+  label: string;
+  onPress?: () => void;
+  testID?: string;
+  variant?: "primary" | "secondary" | "ghost" | "danger" | "success";
+  disabled?: boolean;
+  fullWidth?: boolean;
+  icon?: React.ReactNode;
+};
+
+export function Button({
+  label,
+  onPress,
+  testID,
+  variant = "primary",
+  disabled,
+  fullWidth,
+  icon,
+}: ButtonProps) {
+  // While the Global Loading Popup runs, a button disabled only for the
+  // busy state keeps its normal look (taps are blocked by the popup).
+  const loadingNow = !!useActiveLoading();
+  const palette = getButtonPalette(variant, !!disabled && !loadingNow);
+  return (
+    <Pressable
+      testID={testID}
+      onPress={onPress}
+      disabled={disabled}
+      style={({ pressed }) => [
+        s.btn,
+        {
+          backgroundColor: palette.bg,
+          borderColor: palette.border,
+          opacity: pressed && !disabled ? 0.85 : 1,
+          width: fullWidth ? "100%" : undefined,
+        },
+      ]}
+    >
+      {icon}
+      <Text style={[s.btnLabel, { color: palette.fg }]}>{label}</Text>
+    </Pressable>
+  );
+}
+
+function getButtonPalette(variant: NonNullable<ButtonProps["variant"]>, disabled: boolean) {
+  if (disabled) {
+    return { bg: colors.surfaceTertiary, fg: colors.muted, border: colors.border };
+  }
+  switch (variant) {
+    case "primary":
+      return { bg: colors.brand, fg: colors.onBrand, border: colors.brand };
+    case "secondary":
+      return {
+        bg: colors.brandTertiary,
+        fg: colors.onBrandTertiary,
+        border: colors.brandSecondary,
+      };
+    case "ghost":
+      return { bg: "transparent", fg: colors.brandPrimary, border: "transparent" };
+    case "danger":
+      return { bg: colors.error, fg: colors.onError, border: colors.error };
+    case "success":
+      return { bg: colors.success, fg: colors.onSuccess, border: colors.success };
+  }
+}
+
+type FieldProps = TextInputProps & {
+  label: string;
+  testID?: string;
+  /** @deprecated Kept for call-site compatibility — ALL inputs now use
+   *  one consistent typography (system font, 16px, regular weight) so
+   *  placeholders like "Select driver first" match selector text like
+   *  "Select driver" exactly. The prop is accepted but ignored. */
+  mono?: boolean;
+  right?: React.ReactNode;
+  error?: string | null;
+  /** Read-only captured value — light green, not editable. */
+  locked?: boolean;
+  /** Per-screen override for the label text style. */
+  labelStyle?: object;
+  /** Per-screen override for the input wrapper style. */
+  inputWrapStyle?: object;
+  /** Leading Ionicons name — opts into the registration-style input
+   *  (icon, bold label, 14px radius). Screens without it are unchanged. */
+  icon?: string;
+  /** Fixed text before the input (e.g. "+91" country code). */
+  prefix?: string;
+};
+
+export function Field({ label, right, mono: _mono, style, labelStyle, inputWrapStyle, testID, error, locked, editable, icon, prefix, ...rest }: FieldProps) {
+  // Focus ring (design review, Oct 2026): a 1.5px brand-blue border while
+  // the field is active so the user can tell which box they're typing in,
+  // even outdoors in glare. Error state still wins over the focus ring.
+  const [focused, setFocused] = useState(false);
+  return (
+    <View style={[s.fieldWrap, icon ? s.proWrap : null]}>
+      {/* Empty label renders nothing — an empty Text still occupied a
+          full line-height and double-spaced forms that draw their own
+          label row (e.g. Add Driver → Monthly Salary). */}
+      {label ? (
+        <Text style={[s.fieldLabel, icon ? s.proLabel : null, labelStyle]}>{label}</Text>
+      ) : null}
+      <View
+        style={[
+          s.fieldInputWrap,
+          icon ? s.proInputWrap : null,
+          inputWrapStyle,
+          focused && !error ? s.fieldInputWrapFocused : null,
+          error
+            ? { borderColor: colors.error, backgroundColor: colors.errorBg }
+            : null,
+        ]}
+      >
+        {icon ? (
+          <Ionicons name={icon as any} size={18} color={colors.onSurface} style={s.proIcon} />
+        ) : null}
+        {prefix ? <Text style={[s.fieldInput, s.fieldPrefix]}>{prefix}</Text> : null}
+        <TextInput
+          testID={testID}
+          placeholderTextColor={colors.muted}
+          editable={locked ? false : editable}
+          onFocus={(e) => {
+            setFocused(true);
+            rest.onFocus?.(e);
+          }}
+          onBlur={(e) => {
+            setFocused(false);
+            rest.onBlur?.(e);
+          }}
+          style={[
+            s.fieldInput,
+            // Lets the input shrink inside narrow (side-by-side) fields so
+            // focusing it never widens the row and scrolls the form sideways.
+            { minWidth: 0 },
+            style as any,
+          ]}
+          {...rest}
+        />
+        {right}
+      </View>
+      {error ? (
+        <Text style={s.errorText} testID={testID ? `${testID}-error` : undefined}>
+          {error}
+        </Text>
+      ) : null}
+    </View>
+  );
+}
+
+type SelectRowProps = {
+  label: string;
+  value?: string;
+  placeholder?: string;
+  onPress: () => void;
+  testID?: string;
+  error?: string | null;
+  /** Read-only captured value — light green, press disabled. */
+  locked?: boolean;
+  /** Leading Ionicons name — registration-style row (see Field.icon). */
+  icon?: string;
+};
+
+export function SelectRow({ label, value, placeholder, onPress, testID, error, locked, icon }: SelectRowProps) {
+  return (
+    <View style={[s.fieldWrap, icon ? s.proWrap : null]}>
+      <Text style={[s.fieldLabel, icon ? s.proLabel : null]}>{label}</Text>
+      <Pressable
+        testID={testID}
+        onPress={locked ? undefined : onPress}
+        style={({ pressed }) => [
+          s.fieldInputWrap,
+          icon ? s.proInputWrap : null,
+          {
+            opacity: pressed && !locked ? 0.85 : 1,
+          },
+          error
+            ? { borderColor: colors.error, backgroundColor: colors.errorBg }
+            : null,
+        ]}
+      >
+        {icon ? (
+          <Ionicons name={icon as any} size={18} color={colors.onSurface} style={s.proIcon} />
+        ) : null}
+        <Text
+          numberOfLines={icon ? 1 : undefined}
+          style={[
+            s.fieldInput,
+            { paddingVertical: 0, color: value ? colors.onSurface : colors.muted },
+          ]}
+        >
+          {value || placeholder || "Select"}
+        </Text>
+        {/* Locked rows show NO trailing icon at all — just the plain
+            non-editable value (client rule, Oct 2026: no lock icon, no
+            green background). */}
+        {!locked && icon ? (
+          <Ionicons name="chevron-down" size={18} color={colors.muted} style={{ marginLeft: spacing.sm }} />
+        ) : !locked ? (
+          <Text style={{ color: colors.muted, fontSize: 18, marginRight: spacing.sm }}>
+            ›
+          </Text>
+        ) : null}
+      </Pressable>
+      {error ? (
+        <Text style={s.errorText} testID={testID ? `${testID}-error` : undefined}>
+          {error}
+        </Text>
+      ) : null}
+    </View>
+  );
+}
+
+export function Card({ style, children, ...rest }: ViewProps) {
+  return (
+    <View {...rest} style={[s.card, style]}>
+      {children}
+    </View>
+  );
+}
+
+export function Chip({
+  label,
+  tone = "neutral",
+  testID,
+}: {
+  label: string;
+  tone?: "neutral" | "success" | "danger" | "info" | "brand";
+  testID?: string;
+}) {
+  const palette = getChipPalette(tone);
+  return (
+    <View
+      testID={testID}
+      style={[s.chip, { backgroundColor: palette.bg, borderColor: palette.border }]}
+    >
+      <Text style={[s.chipText, { color: palette.fg }]}>{label}</Text>
+    </View>
+  );
+}
+
+function getChipPalette(tone: "neutral" | "success" | "danger" | "info" | "brand") {
+  switch (tone) {
+    case "success":
+      return { bg: colors.successBg, fg: colors.success, border: colors.successBg };
+    case "danger":
+      return { bg: colors.errorBg, fg: colors.error, border: colors.errorBg };
+    case "info":
+      return { bg: colors.brandTertiary, fg: colors.info, border: colors.brandSecondary };
+    case "brand":
+      return { bg: colors.brandSecondary, fg: colors.onBrandSecondary, border: colors.brandSecondary };
+    default:
+      return { bg: colors.surfaceTertiary, fg: colors.onSurfaceTertiary, border: colors.border };
+  }
+}
+
+/** Centered empty-list placeholder: icon + title + subtitle. */
+export function EmptyState({
+  icon,
+  title,
+  subtitle,
+  testID,
+}: {
+  icon?: string;
+  title: string;
+  subtitle?: string;
+  testID?: string;
+}) {
+  return (
+    <View style={emptyStyles.wrap} testID={testID}>
+      {icon ? (
+        <View style={emptyStyles.iconWrap}>
+          <Ionicons name={icon as any} size={28} color={colors.muted} />
+        </View>
+      ) : null}
+      <Text style={emptyStyles.title}>{title}</Text>
+      {subtitle ? <Text style={emptyStyles.subtitle}>{subtitle}</Text> : null}
+    </View>
+  );
+}
+
+const emptyStyles = StyleSheet.create({
+  wrap: { alignItems: "center", paddingVertical: spacing.xl * 1.5, paddingHorizontal: spacing.lg },
+  iconWrap: {
+    width: 56,
+    height: 56,
+    borderRadius: 28,
+    backgroundColor: colors.surfaceSecondary,
+    borderWidth: 1,
+    borderColor: colors.border,
+    alignItems: "center",
+    justifyContent: "center",
+    marginBottom: spacing.md,
+  },
+  title: { fontSize: 15, fontWeight: "800", color: colors.onSurface, textAlign: "center" },
+  subtitle: { fontSize: 12, color: colors.muted, textAlign: "center", marginTop: 4, lineHeight: 18 },
+});
+
+const s = StyleSheet.create({
+  btn: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "center",
+    gap: spacing.sm,
+    paddingVertical: 8,
+    paddingHorizontal: spacing.lg,
+    borderRadius: 10,
+    borderWidth: 1,
+    minHeight: 40,
+  },
+  btnLabel: {
+    fontSize: 14,
+    fontWeight: "500",
+    letterSpacing: 0.2,
+  },
+  fieldWrap: {
+    marginBottom: spacing.lg,
+  },
+  fieldLabel: {
+    // Design review (Oct 2026): 11px uppercase was hard to read outdoors.
+    // Now 13px sentence-case medium — sentence case reads ~13% faster.
+    fontSize: 13,
+    fontWeight: "500",
+    color: colors.onSurfaceSecondary,
+    marginBottom: spacing.sm,
+    letterSpacing: 0.2,
+  },
+  fieldInputWrap: {
+    flexDirection: "row",
+    alignItems: "center",
+    borderWidth: 1,
+    // Darker than the card border (#E2E8F0) so inputs stay visible in
+    // sunlight; radius 8 = standard professional ledger (not playful).
+    borderColor: colors.inputBorder,
+    backgroundColor: colors.surface,
+    borderRadius: 8,
+    paddingHorizontal: spacing.md,
+    minHeight: 52,
+  },
+  // Registration-style variant (opt-in via the `icon` prop).
+  proWrap: { marginBottom: spacing.md },
+  fieldPrefix: { flex: 0, flexGrow: 0, marginRight: spacing.sm, fontWeight: "700" },
+  proLabel: {
+    fontWeight: "800",
+    color: colors.onSurface,
+    letterSpacing: 0,
+  },
+  proInputWrap: {
+    borderColor: colors.border,
+    borderRadius: 14,
+  },
+  proIcon: { marginRight: spacing.sm },
+  fieldInputWrapFocused: {
+    borderColor: colors.brandPrimary,
+    borderWidth: 1.5,
+  },
+  fieldInput: {
+    flex: 1,
+    // 16px/500 input text: prevents iOS auto-zoom, and user-entered text
+    // (medium) stands apart from 400-weight placeholders.
+    fontSize: 16,
+    fontWeight: "500",
+    // On RN Web (Emergent preview) TextInput renders as an <input>
+    // which shows the browser's default black focus outline. Set
+    // outlineWidth to 0 so the field's own rounded border is the
+    // only focus indicator. `outline*` keys are ignored on native.
+    // @ts-expect-error - web-only style
+    outlineWidth: 0,
+    // @ts-expect-error - web-only style
+    outlineStyle: "none",
+    color: colors.onSurface,
+    paddingVertical: 14,
+  },
+  errorText: {
+    color: colors.error,
+    fontSize: 12,
+    fontWeight: "600",
+    marginTop: 6,
+  },
+  card: {
+    backgroundColor: colors.surface,
+    borderColor: colors.border,
+    borderWidth: 1,
+    borderRadius: radius.md,
+    padding: spacing.lg,
+  },
+  chip: {
+    paddingHorizontal: spacing.md,
+    paddingVertical: 4,
+    borderRadius: radius.sm,
+    borderWidth: 1,
+    alignSelf: "flex-start",
+  },
+  chipText: {
+    fontFamily: monoFont,
+    fontSize: 11,
+    fontWeight: "700",
+  },
+});
