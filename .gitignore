@@ -94,3 +94,4 @@ credentials.json
 gsm-suppliers-trips-source.zip
 
 .env
+frontend/.env
